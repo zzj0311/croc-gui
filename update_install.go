@@ -1,0 +1,309 @@
+package main
+
+import (
+	"archive/zip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type installUpdate struct {
+	StateDir string
+	Staging  string
+	App      string
+}
+
+type updateMove struct {
+	Source      string
+	Destination string
+}
+
+func (u installUpdate) destinations() (string, []updateMove, error) {
+	if !filepath.IsAbs(u.App) || !filepath.IsAbs(u.Staging) || !filepath.IsAbs(u.StateDir) {
+		return "", nil, errors.New("invalid update paths")
+	}
+	if runtime.GOOS == "darwin" {
+		contents := filepath.Dir(filepath.Dir(u.App))
+		bundle := filepath.Dir(contents)
+		if filepath.Base(contents) != "Contents" || filepath.Base(filepath.Dir(u.App)) != "MacOS" ||
+			!strings.HasSuffix(bundle, ".app") {
+			return "", nil, errors.New("install the Croc GUI application bundle first")
+		}
+		return filepath.Dir(bundle), []updateMove{{
+			Source: filepath.Join(u.Staging, "Croc GUI.app"), Destination: bundle,
+		}}, nil
+	}
+	app, croc := "crocgui", "croc"
+	if runtime.GOOS == "windows" {
+		app, croc = app+".exe", croc+".exe"
+	}
+	if !strings.EqualFold(filepath.Base(u.App), app) {
+		return "", nil, errors.New("run the app under its original filename to install updates")
+	}
+	parent := filepath.Dir(u.App)
+	return parent, []updateMove{
+		{filepath.Join(u.Staging, app), u.App},
+		{filepath.Join(u.Staging, croc), filepath.Join(parent, croc)},
+	}, nil
+}
+
+func unpackUpdate(archive, dir string) error {
+	z, err := zip.OpenReader(archive)
+	if err != nil {
+		return err
+	}
+	defer z.Close()
+	root := packageLabel() + "/"
+	var expanded uint64
+	for _, f := range z.File {
+		relative, exists := strings.CutPrefix(f.Name, root)
+		if !exists || relative == "" || f.FileInfo().IsDir() {
+			continue
+		}
+		if path.Clean(relative) != relative || strings.Contains(relative, "\\") ||
+			!filepath.IsLocal(filepath.FromSlash(relative)) || !f.Mode().IsRegular() {
+			return errors.New("the release archive contains an unsafe path")
+		}
+		if runtime.GOOS == "darwin" {
+			if !strings.HasPrefix(relative, "Croc GUI.app/Contents/") {
+				continue
+			}
+		} else {
+			switch relative {
+			case "crocgui", "croc", "crocgui.exe", "croc.exe":
+			default:
+				continue
+			}
+		}
+		if f.UncompressedSize64 > 2*maxUpdateArchive-expanded {
+			return errors.New("the expanded update package is too large")
+		}
+		expanded += f.UncompressedSize64
+		target := filepath.Join(dir, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		entry, err := f.Open()
+		if err != nil {
+			return err
+		}
+		err = writeNewUpdateFile(target, entry, f.Mode().Perm(), int64(f.UncompressedSize64))
+		_ = entry.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeNewUpdateFile(target string, from io.Reader, mode os.FileMode, size int64) error {
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode|0600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(file, io.LimitReader(from, size+1))
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || n != size {
+		_ = os.Remove(target)
+		return errors.New("an update file could not be copied completely")
+	}
+	return nil
+}
+
+func stageUpdate(ctx context.Context, m *jobs, asset releaseAsset, token string) (installUpdate, string, error) {
+	app, err := os.Executable()
+	if err != nil {
+		return installUpdate{}, "", err
+	}
+	updatesDir := filepath.Join(m.store.dir, "updates")
+	if err := makePrivateDir(updatesDir); err != nil {
+		return installUpdate{}, "", err
+	}
+	private, err := os.MkdirTemp(updatesDir, "request-")
+	if err != nil {
+		return installUpdate{}, "", err
+	}
+	spec := installUpdate{StateDir: m.store.dir, Staging: private, App: app}
+	parent, _, err := spec.destinations()
+	if err != nil {
+		_ = os.RemoveAll(private)
+		return installUpdate{}, "", err
+	}
+	staging, err := os.MkdirTemp(parent, ".crocgui-update-")
+	if err != nil {
+		_ = os.RemoveAll(private)
+		return installUpdate{}, "", errors.New("Croc GUI cannot write to its installation folder")
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = os.RemoveAll(staging)
+			_ = os.RemoveAll(private)
+		}
+	}()
+	spec.Staging = staging
+	archive := filepath.Join(private, "release.zip")
+	if err := downloadUpdate(ctx, asset, token, archive); err != nil {
+		return installUpdate{}, "", err
+	}
+	if err := unpackUpdate(archive, staging); err != nil {
+		return installUpdate{}, "", err
+	}
+	_ = os.Remove(archive)
+	if err := spec.checkFiles(); err != nil {
+		return installUpdate{}, "", err
+	}
+	worker := filepath.Join(private, filepath.Base(app))
+	input, err := os.Open(app)
+	if err != nil {
+		return installUpdate{}, "", err
+	}
+	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return installUpdate{}, "", err
+	}
+	if err := writeNewUpdateFile(worker, input, 0700, info.Size()); err != nil {
+		return installUpdate{}, "", err
+	}
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return installUpdate{}, "", err
+	}
+	if err := os.WriteFile(filepath.Join(private, "update.json"), data, 0600); err != nil {
+		return installUpdate{}, "", err
+	}
+	success = true
+	return spec, worker, nil
+}
+
+func (u installUpdate) checkFiles() error {
+	_, moves, err := u.destinations()
+	if err != nil {
+		return err
+	}
+	for _, move := range moves {
+		if _, err := os.Lstat(move.Source); err != nil {
+			return errors.New("the update package is missing its application files")
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		base := filepath.Join(moves[0].Source, "Contents")
+		for _, file := range []string{"Info.plist", "MacOS/crocgui", "MacOS/croc"} {
+			info, err := os.Lstat(filepath.Join(base, filepath.FromSlash(file)))
+			if err != nil || !info.Mode().IsRegular() {
+				return errors.New("the update package is missing part of the application bundle")
+			}
+		}
+	}
+	return nil
+}
+
+func applyUpdate(request string) error {
+	data, err := os.ReadFile(request)
+	if err != nil {
+		return err
+	}
+	var spec installUpdate
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return err
+	}
+	defer os.Remove(request)
+	parent, moves, err := spec.destinations()
+	if err != nil || filepath.Dir(spec.Staging) != parent ||
+		!strings.HasPrefix(filepath.Base(spec.Staging), ".crocgui-update-") {
+		return errors.New("invalid staged update")
+	}
+	if err := spec.checkFiles(); err != nil {
+		return err
+	}
+	var lock *os.File
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		lock, err = lockInstance(filepath.Join(spec.StateDir, "instance.lock"))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, alreadyRunning) {
+			return err
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if lock == nil {
+		return errors.New("the running app did not quit for the update")
+	}
+	err = replaceInstall(spec.Staging, moves)
+	_ = lock.Close()
+	note := "Croc GUI was updated."
+	if err != nil {
+		note = "Croc GUI could not install the update. Check installation folder permissions."
+	} else {
+		_ = os.RemoveAll(spec.Staging)
+	}
+	_ = os.WriteFile(filepath.Join(spec.StateDir, "update-status"), []byte(note), 0600)
+	cmd := exec.Command(spec.App, "--state-dir", spec.StateDir)
+	restartErr := cmd.Start()
+	if restartErr == nil {
+		_ = cmd.Process.Release()
+	}
+	return errors.Join(err, restartErr)
+}
+
+func (m *jobs) startUpdateWorker(worker string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closing {
+		return errors.New("Croc GUI is already closing")
+	}
+	for _, j := range m.items {
+		if !terminal(j.State) || j.running || j.attempt != nil && !j.attempt.finished() {
+			return errors.New("wait for active transfers to finish before installing the update")
+		}
+	}
+	cmd := exec.Command(worker, "--apply-update", filepath.Join(filepath.Dir(worker), "update.json"))
+	hideChildWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return errors.New("could not start the update installer")
+	}
+	_ = cmd.Process.Release()
+	m.closing = true
+	return nil
+}
+
+func replaceInstall(staging string, moves []updateMove) error {
+	backups := make([]updateMove, 0, len(moves))
+	installed := make([]updateMove, 0, len(moves))
+	rollback := func() error {
+		var rollbackErr error
+		for i := len(installed) - 1; i >= 0; i-- {
+			move := installed[i]
+			rollbackErr = errors.Join(rollbackErr, os.Rename(move.Destination, move.Source))
+		}
+		for i := len(backups) - 1; i >= 0; i-- {
+			move := backups[i]
+			rollbackErr = errors.Join(rollbackErr, os.Rename(move.Source, move.Destination))
+		}
+		return rollbackErr
+	}
+	for _, move := range moves {
+		backup := filepath.Join(staging, ".previous-"+filepath.Base(move.Destination))
+		err := os.Rename(move.Destination, backup)
+		if err == nil {
+			backups = append(backups, updateMove{backup, move.Destination})
+		} else if !os.IsNotExist(err) {
+			return errors.Join(err, rollback())
+		}
+		if err := os.Rename(move.Source, move.Destination); err != nil {
+			return errors.Join(err, rollback())
+		}
+		installed = append(installed, move)
+	}
+	return nil
+}

@@ -1,0 +1,649 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+let token = location.hash.slice(1);
+try {
+  if (/^[a-f0-9]{64}$/.test(token)) {
+    sessionStorage.setItem("crocgui-session", token);
+    history.replaceState(null, "", location.pathname);
+  } else {
+    token = sessionStorage.getItem("crocgui-session") || "";
+  }
+} catch {}
+
+const state = {
+  data: null, peer: null, volume: null, path: [], selected: new Map(),
+  browser: null, browseSerial: 0, accessPeer: null, reviewed: null, native: false,
+};
+const terminal = new Set(["complete", "failed", "cancelled"]);
+const routes = {direct: "Direct", relay: "Relay", offline: "Offline", nearby: "Nearby"};
+const jobStates = {
+  preparing: "Preparing files", waiting: "Waiting for device",
+  connecting: "Connecting", transferring: "Transferring", complete: "Complete",
+  cancelled: "Cancelled", failed: "Failed",
+};
+
+function node(name, className, content) {
+  const result = document.createElement(name);
+  if (className) result.className = className;
+  if (content !== undefined) result.textContent = content;
+  return result;
+}
+
+function button(label, className, listener) {
+  const result = node("button", className, label);
+  result.type = "button";
+  result.addEventListener("click", listener);
+  return result;
+}
+
+async function api(path, method = "GET", value) {
+  const headers = {Authorization: "Bearer " + token};
+  let body;
+  if (value !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(value);
+  }
+  const response = await fetch("/api/" + path, {method, body, headers});
+  if (response.status === 204) return null;
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) {
+    const result = await response.json();
+    if (response.ok) return result;
+    throw new Error(result.error || "Request failed");
+  }
+  throw new Error((await response.text()).trim() || "Request failed");
+}
+
+function post(path, value) {
+  return api(path, "POST", value);
+}
+
+function tell(message) {
+  const toast = byId("toast");
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(tell.timer);
+  tell.timer = setTimeout(() => { toast.hidden = true; }, 4200);
+}
+
+function byteText(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  const units = ["KB", "MB", "GB", "TB", "PB"];
+  let n = bytes / 1024;
+  let ix = 0;
+  while (n >= 1024 && ix < units.length - 1) {
+    n /= 1024;
+    ix++;
+  }
+  return n.toLocaleString(undefined, {maximumFractionDigits: 1}) + " " + units[ix];
+}
+
+function initials(value) {
+  return Array.from(value.trim()).slice(0, 2).join("").toUpperCase() || "PC";
+}
+
+function selectedPeer() {
+  return state.data?.devices.find((peer) => peer.id === state.peer);
+}
+
+function online(peer) {
+  return peer?.paired && (peer.status === "direct" || peer.status === "relay");
+}
+
+function emptyElement(title, text, action) {
+  const wrapper = node("div", "empty");
+  const content = node("div");
+  content.append(node("strong", "", title), node("p", "", text));
+  if (action) content.append(action);
+  wrapper.append(content);
+  return wrapper;
+}
+
+function renderDevices() {
+  const list = byId("devices");
+  const previous = document.activeElement?.dataset.peer;
+  list.replaceChildren();
+  const devices = state.data?.devices || [];
+  byId("device-count").textContent = devices.length;
+  if (!devices.length) {
+    list.append(node("p", "rail-empty", "Nearby devices appear here when Croc GUI is running."));
+    return;
+  }
+  for (const peer of devices) {
+    const row = button("", "device", () => selectPeer(peer.id));
+    row.dataset.peer = peer.id;
+    if (peer.id === state.peer) row.setAttribute("aria-current", "true");
+    const info = node("span");
+    info.append(node("strong", "", peer.name), node("small", "", routes[peer.status]));
+    row.append(node("span", "device-tag", initials(peer.name)), info);
+    if (online(peer) && state.data.croc) {
+      row.id = "peer-drop-" + peer.id;
+      row.setAttribute("data-file-drop-target", "");
+    }
+    list.append(row);
+    if (previous === peer.id) row.focus();
+  }
+}
+
+let nativeTarget = "";
+let targetUpdate = Promise.resolve();
+function renderHeader() {
+  const peer = selectedPeer();
+  byId("title").textContent = peer?.name || "Devices";
+  byId("subtitle").textContent = !peer ? "Pair a device to send and browse files."
+    : !peer.paired ? "Exchange invites to connect to this device."
+    : peer.status === "offline" ? "This paired device is currently offline."
+    : "Send files or browse the device’s volumes.";
+  byId("route").hidden = !peer;
+  if (peer) {
+    byId("route").dataset.route = peer.status;
+    byId("route").textContent = routes[peer.status];
+  }
+  byId("access-open").hidden = !peer?.paired;
+  byId("drop").hidden = !state.native || !online(peer) || !state.data?.croc;
+  const target = online(peer) ? peer.id : "";
+  if (state.native && target !== nativeTarget) {
+    nativeTarget = target;
+    targetUpdate = targetUpdate.then(() => post("desktop/target", {peer: target})).catch(() => {});
+  }
+  byId("drop-detail").textContent = peer?.status === "relay"
+    ? "Files and folders go through your croc relay."
+    : "Files and folders go directly to this device.";
+  byId("local-name").textContent = state.data?.config.name || "This device";
+  byId("local-status").textContent = state.data ? "Running on this device" : "Connecting";
+  byId("settings-open").disabled = !state.data;
+  byId("pair-open").disabled = !state.data;
+}
+
+function selectPeer(id) {
+  state.peer = id;
+  state.volume = null;
+  state.path = [];
+  state.selected.clear();
+  state.browser = null;
+  renderDevices();
+  renderHeader();
+  loadFolder();
+}
+
+async function refreshState() {
+  const before = selectedPeer();
+  const previous = state.data;
+  const data = await api("state");
+  if (JSON.stringify(previous) === JSON.stringify(data)) return;
+  state.data = data;
+  if (!selectedPeer()) {
+    state.peer = data.devices.find(online)?.id || data.devices[0]?.id || null;
+    state.volume = null;
+    state.path = [];
+    state.selected.clear();
+    state.browser = null;
+  }
+  const after = selectedPeer();
+  if (JSON.stringify(previous?.devices) !== JSON.stringify(data.devices)) renderDevices();
+  renderHeader();
+  if (JSON.stringify(previous?.jobs) !== JSON.stringify(data.jobs)) renderTransfers();
+  if (!previous || before?.id !== after?.id || before?.paired !== after?.paired || online(before) !== online(after)) {
+    await loadFolder();
+  } else {
+    updateFetchButton();
+  }
+}
+
+function renderBreadcrumbs() {
+  const crumbs = byId("breadcrumbs");
+  crumbs.replaceChildren();
+  if (!state.volume) return;
+  crumbs.append(button("Volumes", "text-button", () => goFolder(null, [])));
+  const segments = [state.volume.name, ...state.path];
+  segments.forEach((segment, index) => {
+    crumbs.append(node("span", "", "›"));
+    if (index === segments.length - 1) crumbs.append(node("span", "", segment));
+    else crumbs.append(button(segment, "text-button", () => goFolder(state.volume, state.path.slice(0, index))));
+  });
+}
+
+function goFolder(volume, path) {
+  state.volume = volume;
+  state.path = path;
+  state.selected.clear();
+  state.browser = null;
+  loadFolder();
+}
+
+async function loadFolder(after = "") {
+  const sequence = ++state.browseSerial;
+  const peer = selectedPeer();
+  if (!online(peer)) {
+    state.browser = null;
+    renderBrowser();
+    return;
+  }
+  if (!after) {
+    state.browser = {loading: true};
+    renderBrowser();
+  }
+  try {
+    const listing = await post("peer/" + peer.id + "/list", {
+      volume: state.volume?.id || "", path: state.path, after,
+    });
+    if (sequence !== state.browseSerial) return;
+    if (after) listing.entries = [...(state.browser.entries || []), ...(listing.entries || [])];
+    state.browser = listing;
+  } catch (error) {
+    if (sequence !== state.browseSerial) return;
+    state.browser = {error: error.message};
+  }
+  renderBrowser();
+}
+
+function updateFetchButton() {
+  const fetchButton = byId("fetch");
+  fetchButton.hidden = !online(selectedPeer()) || !state.volume || !!state.browser?.error;
+  fetchButton.disabled = !state.selected.size || !state.data?.croc;
+  fetchButton.textContent = state.selected.size ? "Fetch " + state.selected.size : "Fetch";
+}
+
+function renderBrowser() {
+  const panel = byId("file-browser");
+  panel.replaceChildren();
+  renderBreadcrumbs();
+  const peer = selectedPeer();
+  const listing = state.browser;
+  byId("refresh").hidden = !online(peer);
+  updateFetchButton();
+  if (!peer) {
+    panel.append(emptyElement("No device selected", "Pair two devices to browse and fetch files.",
+      button("Pair device", "button secondary", openPair)));
+  } else if (!peer.paired) {
+    panel.append(emptyElement("Pair to connect", "Approve each device’s invite before browsing.",
+      button("Pair device", "button secondary", openPair)));
+  } else if (!online(peer)) {
+    panel.append(emptyElement("Device offline", "The companion must be running on the other device."));
+  } else if (listing?.loading) {
+    panel.append(emptyElement("Loading", "Getting the current folder from the device."));
+  } else if (listing?.error) {
+    panel.append(emptyElement("Can’t open this location", listing.error));
+  } else if (listing && !state.volume) {
+    if (listing.volumes?.length) renderFiles(panel, listing.volumes, true);
+    else panel.append(emptyElement("No volumes available", "Refresh once a local drive has been mounted."));
+  } else if (listing?.entries?.length) {
+    renderFiles(panel, listing.entries, false);
+    if (listing.next) {
+      panel.append(button("Load more", "button secondary load-more", async (event) => {
+        event.currentTarget.disabled = true;
+        await loadFolder(listing.next);
+      }));
+    }
+  } else if (listing) {
+    panel.append(emptyElement("This folder is empty", "There are no readable files or folders here."));
+  }
+}
+
+function renderFiles(panel, entries, volumes) {
+  const scroll = node("div", "scroll-table");
+  const table = node("table", "file-table");
+  const heading = node("tr");
+  const selectAll = node("input");
+  selectAll.type = "checkbox";
+  selectAll.setAttribute("aria-label", "Select all displayed files and folders");
+  selectAll.checked = entries.length > 0 && entries.every((item) => state.selected.has(item.name));
+  selectAll.indeterminate = !selectAll.checked && entries.some((item) => state.selected.has(item.name));
+  selectAll.addEventListener("change", () => {
+    state.selected.clear();
+    if (selectAll.checked) {
+      for (const item of entries.slice(0, 256)) {
+        state.selected.set(item.name, {volume: state.volume.id, path: [...state.path, item.name]});
+      }
+    }
+    renderBrowser();
+  });
+  const selectHead = node("th");
+  if (!volumes) selectHead.append(selectAll);
+  heading.append(selectHead, node("th", "", "Name"), node("th", "", "Size"), node("th", "date", "Modified"));
+  const head = node("thead");
+  head.append(heading);
+  table.append(head);
+  const body = node("tbody");
+  for (const item of entries) {
+    const row = node("tr");
+    const check = node("td");
+    if (!volumes) {
+      const input = node("input");
+      input.type = "checkbox";
+      input.setAttribute("aria-label", "Select " + item.name);
+      input.checked = state.selected.has(item.name);
+      input.addEventListener("change", () => {
+        if (!input.checked) state.selected.delete(item.name);
+        else if (state.selected.size < 256) state.selected.set(item.name, {
+          volume: state.volume.id, path: [...state.path, item.name],
+        });
+        else {
+          input.checked = false;
+          tell("Select up to 256 entries per transfer.");
+        }
+        selectAll.checked = entries.every((entry) => state.selected.has(entry.name));
+        selectAll.indeterminate = !selectAll.checked && state.selected.size > 0;
+        updateFetchButton();
+      });
+      check.append(input);
+    }
+    const name = node("td");
+    const label = node("div", "file-name");
+    const icon = node("span", "file-icon", volumes ? "▣" : item.folder ? "▰" : "▤");
+    icon.setAttribute("aria-hidden", "true");
+    label.append(icon);
+    if (volumes) label.append(button(item.name, "text-button", () => goFolder(item, [])));
+    else if (item.folder) label.append(button(item.name, "text-button", () => goFolder(state.volume, [...state.path, item.name])));
+    else label.append(node("span", "", item.name));
+    name.append(label);
+    const modified = item.modified ? new Date(item.modified).toLocaleString() : "—";
+    row.append(check, name, node("td", "size", volumes || item.folder ? "—" : byteText(item.size)),
+      node("td", "date", modified));
+    body.append(row);
+  }
+  table.append(body);
+  scroll.append(table);
+  panel.append(scroll);
+}
+
+function renderTransfers() {
+  const queue = byId("transfers");
+  const jobs = state.data?.jobs || [];
+  const active = jobs.filter((job) => !terminal.has(job.state)).length;
+  byId("active-count").textContent = active ? active + " active" : "";
+  if (!jobs.length) {
+    queue.replaceChildren(emptyElement("No transfers yet", "Sends and fetches will appear here."));
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const job of jobs) {
+    const receiver = job.kind === "receive" || job.kind === "fetch";
+    const icon = node("span", "transfer-icon", receiver ? "↓" : "↑");
+    icon.setAttribute("aria-hidden", "true");
+    const label = node("div");
+    const peer = state.data.devices.find((entry) => entry.id === job.peer)?.name || "Peer";
+    const details = [receiver ? "From " + peer : "To " + peer, jobStates[job.state] || job.state];
+    if (job.route) details.push(routes[job.route]);
+    if (job.bytes > 0) details.push(byteText(job.bytes));
+    label.append(node("strong", "", job.name), node("small", "", details.join(" · ")));
+    if (!terminal.has(job.state)) {
+      const progress = node("progress");
+      progress.max = 100;
+      if (job.percent >= 0) progress.value = job.percent;
+      progress.setAttribute("aria-label", "Progress for " + job.name);
+      label.append(progress);
+    }
+    if (job.message) label.append(node("p", "field-message", job.message));
+    const actions = node("div");
+    if (!terminal.has(job.state)) actions.append(jobButton(job, "Cancel", "cancel"));
+    else if (job.destination) {
+      const open = jobButton(job, "Open folder", "open");
+      open.title = job.destination;
+      actions.append(open);
+    } else if (job.retry) actions.append(jobButton(job, "Retry", "retry"));
+    const row = node("div", "transfer");
+    row.append(icon, label, actions);
+    fragment.append(row);
+  }
+  queue.replaceChildren(fragment);
+}
+
+function jobButton(job, label, action) {
+  return button(label, "button secondary", async (event) => {
+    const target = event.currentTarget;
+    target.disabled = true;
+    try {
+      await post("job/" + job.id + "/" + action);
+      if (action !== "open") await refreshState();
+    } catch (error) {
+      tell(error.message);
+    } finally {
+      target.disabled = false;
+    }
+  });
+}
+
+async function fetchSelection() {
+  const peer = selectedPeer();
+  if (!online(peer) || !state.selected.size) return;
+  try {
+    await post("peer/" + peer.id + "/fetch", Array.from(state.selected.values()));
+    state.selected.clear();
+    renderBrowser();
+    await refreshState();
+  } catch (error) {
+    tell(error.message);
+  }
+}
+
+async function openPair() {
+  const dialog = byId("pair-dialog");
+  state.reviewed = null;
+  byId("my-invite").value = "";
+  byId("peer-invite").value = "";
+  byId("pair-preview").hidden = true;
+  byId("pair-error").textContent = "";
+  byId("review-invite").textContent = "Review invite";
+  dialog.showModal();
+  try {
+    byId("my-invite").value = (await api("invite")).invite;
+  } catch (error) {
+    byId("pair-error").textContent = error.message;
+  }
+}
+
+async function reviewInvite() {
+  const control = byId("review-invite");
+  const invite = byId("peer-invite").value;
+  control.disabled = true;
+  byId("pair-error").textContent = "";
+  try {
+    if (state.reviewed?.invite === invite) {
+      await post("pair", {invite, id: state.reviewed.id});
+      byId("pair-dialog").close();
+      await refreshState();
+      selectPeer(state.reviewed.id);
+      tell("Invite approved. The other device must also approve yours.");
+      return;
+    }
+    const peer = await post("preview", {invite});
+    state.reviewed = {invite, id: peer.id};
+    const preview = byId("pair-preview");
+    preview.textContent = peer.name + " · " + peer.id.slice(0, 16).match(/.{4}/g).join(" ");
+    preview.hidden = false;
+    control.textContent = "Approve device";
+  } catch (error) {
+    byId("pair-error").textContent = error.message;
+  } finally {
+    control.disabled = false;
+  }
+}
+
+function openAccess() {
+  const peer = selectedPeer();
+  if (!peer?.paired) return;
+  state.accessPeer = peer.id;
+  byId("access-peer").textContent = peer.name;
+  byId("access-read").checked = peer.read;
+  byId("access-error").textContent = "";
+  byId("access-dialog").showModal();
+}
+
+async function saveAccess(remove) {
+  if (remove && !window.confirm("Unpair this device and stop its active transfers?")) return;
+  try {
+    await post("peer/" + state.accessPeer, {read: byId("access-read").checked, remove});
+    byId("access-dialog").close();
+    await refreshState();
+  } catch (error) {
+    byId("access-error").textContent = error.message;
+  }
+}
+
+function openSettings() {
+  if (!state.data) return;
+  const config = state.data.config;
+  byId("device-name").value = config.name;
+  byId("receive-dir").value = config.receiveDir;
+  byId("relay-address").value = config.relayAddress;
+  byId("relay-password").value = "";
+  byId("relay-password").placeholder = config.hasRelayPassword ? "Saved password" : "Use relay default";
+  byId("clear-password-row").hidden = !config.hasRelayPassword;
+  byId("clear-password").checked = false;
+  byId("auto-start").checked = config.autoStart;
+  byId("app-version").textContent = config.version;
+  byId("github-token").value = "";
+  byId("github-token").placeholder = config.hasGitHubToken ? "Saved token" : "Repository Contents read token";
+  byId("clear-github-token-row").hidden = !config.hasGitHubToken;
+  byId("clear-github-token").checked = false;
+  byId("install-update").hidden = true;
+  byId("update-message").textContent = config.updateNotice || "";
+  byId("settings-message").textContent = "";
+  byId("settings-dialog").showModal();
+}
+
+async function saveSettings(test) {
+  const message = byId("settings-message");
+  const save = byId("settings-save");
+  const testButton = byId("test-relay");
+  save.disabled = testButton.disabled = true;
+  message.textContent = "";
+  message.classList.remove("ok");
+  try {
+    await post("settings", settingsInput());
+    if (test) {
+      message.textContent = "Testing relay…";
+      const result = await post("test-relay");
+      message.classList.toggle("ok", result.status === "ok");
+      message.textContent = result.message;
+    } else byId("settings-dialog").close();
+    await refreshState();
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    save.disabled = testButton.disabled = false;
+  }
+}
+
+function settingsInput() {
+  return {
+    name: byId("device-name").value, receiveDir: byId("receive-dir").value,
+    relayAddress: byId("relay-address").value, relayPassword: byId("relay-password").value,
+    clearPassword: byId("clear-password").checked, autoStart: byId("auto-start").checked,
+    githubToken: byId("github-token").value, clearGitHubToken: byId("clear-github-token").checked,
+  };
+}
+
+let latestUpdate;
+byId("check-update").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const message = byId("update-message");
+  byId("install-update").hidden = true;
+  button.disabled = true;
+  try {
+    await post("settings", settingsInput());
+    message.textContent = "Checking GitHub Releases…";
+    latestUpdate = await api("update");
+    message.textContent = latestUpdate.available ? latestUpdate.latest + " is available." : "Croc GUI is up to date.";
+    byId("install-update").hidden = !latestUpdate.available;
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+byId("install-update").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  byId("update-message").textContent = "Downloading and verifying the update…";
+  try {
+    await post("update/install", {version: latestUpdate.latest});
+    byId("update-message").textContent = "Restarting Croc GUI…";
+  } catch (error) {
+    byId("update-message").textContent = error.message;
+    button.disabled = false;
+  }
+});
+
+async function tick() {
+  const errorBox = byId("connection-error");
+  try {
+    await refreshState();
+    errorBox.hidden = state.data.croc;
+    errorBox.textContent = state.data.croc ? "" : "The bundled croc executable is missing or has the wrong version.";
+  } catch {
+    errorBox.hidden = false;
+    errorBox.textContent = "Can’t reach the companion. Open Croc GUI again from the tray.";
+  }
+  setTimeout(tick, 1100);
+}
+
+byId("pair-open").addEventListener("click", openPair);
+byId("review-invite").addEventListener("click", reviewInvite);
+byId("peer-invite").addEventListener("input", () => {
+  state.reviewed = null;
+  byId("pair-preview").hidden = true;
+  byId("review-invite").textContent = "Review invite";
+});
+byId("copy-invite").addEventListener("click", async () => {
+  const input = byId("my-invite");
+  try {
+    await navigator.clipboard.writeText(input.value);
+    tell("Invite copied.");
+  } catch {
+    input.select();
+  }
+});
+byId("access-open").addEventListener("click", openAccess);
+byId("access-save").addEventListener("click", () => saveAccess(false));
+byId("unpair").addEventListener("click", () => saveAccess(true));
+byId("settings-open").addEventListener("click", openSettings);
+byId("settings-save").addEventListener("click", () => saveSettings(false));
+byId("test-relay").addEventListener("click", () => saveSettings(true));
+byId("quit").addEventListener("click", async () => {
+  if (!window.confirm("Quit Croc GUI and stop active transfers?")) return;
+  try {
+    await post("quit");
+    byId("settings-dialog").close();
+  } catch (error) {
+    tell(error.message);
+  }
+});
+byId("refresh").addEventListener("click", () => {
+  state.selected.clear();
+  loadFolder();
+});
+byId("fetch").addEventListener("click", fetchSelection);
+async function pickFiles(folder) {
+  const peer = selectedPeer();
+  if (!online(peer)) return;
+  try {
+    await post("desktop/pick", {peer: peer.id, folder});
+    await refreshState();
+  } catch (error) {
+    tell(error.message);
+  }
+}
+byId("send-files").addEventListener("click", () => pickFiles(false));
+byId("send-folder").addEventListener("click", () => pickFiles(true));
+for (const close of document.querySelectorAll("dialog .close")) {
+  close.addEventListener("click", () => close.closest("dialog").close());
+}
+renderDevices();
+renderHeader();
+renderBrowser();
+renderTransfers();
+window.crocDesktopNotice = tell;
+async function startDashboard() {
+  try {
+    const response = await fetch("/native/token");
+    if (response.ok) {
+      token = (await response.json()).token;
+      state.native = true;
+    }
+  } catch {}
+  tick();
+}
+startDashboard();

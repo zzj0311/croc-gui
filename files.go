@@ -1,0 +1,254 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+const (
+	pageSize       = 250
+	maxTreeEntries = 100000
+	incomingPrefix = ".crocgui-incoming-"
+)
+
+type volume struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Path string `json:"-"`
+}
+
+func localVolumes() []volume {
+	paths := volumePaths()
+	slices.Sort(paths)
+	var volumes []volume
+	for _, path := range slices.Compact(paths) {
+		digest := sha256.Sum256([]byte(path))
+		volumes = append(volumes, volume{ID: hex.EncodeToString(digest[:16]), Name: path, Path: path})
+	}
+	return volumes
+}
+
+type fileRef struct {
+	Volume string   `json:"volume"`
+	Path   []string `json:"path"`
+}
+
+type listRequest struct {
+	fileRef
+	After string `json:"after"`
+}
+
+type entry struct {
+	Name     string    `json:"name"`
+	Folder   bool      `json:"folder"`
+	Size     int64     `json:"size"`
+	Modified time.Time `json:"modified"`
+}
+
+type listing struct {
+	Volumes []volume `json:"volumes,omitempty"`
+	Entries []entry  `json:"entries"`
+	Next    string   `json:"next,omitempty"`
+}
+
+type fileTree struct {
+	stateDir string
+}
+
+var excludedFile = errors.New("path is excluded")
+
+func localComponent(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 1024 ||
+		strings.ContainsAny(name, "/\x00") || !utf8.ValidString(name) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return portableComponent(name)
+	}
+	return true
+}
+
+func portableComponent(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 || !utf8.ValidString(name) ||
+		strings.ContainsAny(name, "/\\:<>|\"?*") || strings.HasSuffix(name, ".") ||
+		strings.HasSuffix(name, " ") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return false
+	}
+	suffix := ""
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		suffix = stem[3:]
+	}
+	return utf8.RuneCountInString(suffix) != 1 || !strings.Contains("123456789¹²³", suffix)
+}
+
+func portableKey(name string) string { return norm.NFC.String(strings.ToLower(name)) }
+
+func protectedName(name string) bool {
+	name = strings.ToLower(name)
+	return name == ".ssh" || name == ".gnupg" || strings.HasPrefix(name, incomingPrefix)
+}
+
+func (tree fileTree) allowed(path string, info os.FileInfo) bool {
+	if protectedName(filepath.Base(path)) || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 ||
+		!(info.IsDir() || info.Mode().IsRegular()) {
+		return false
+	}
+	relative, err := filepath.Rel(tree.stateDir, path)
+	if err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return false
+	}
+	identity := tree.stateDir
+	if info.Mode().IsRegular() {
+		identity = filepath.Join(identity, "settings.json")
+	}
+	private, err := os.Stat(identity)
+	return err != nil || !os.SameFile(info, private)
+}
+
+func (tree fileTree) open(ref fileRef) (*os.File, os.FileInfo, string, error) {
+	if len(ref.Path) > 128 {
+		return nil, nil, "", errors.New("folder path is too deep")
+	}
+	for _, name := range ref.Path {
+		if !localComponent(name) || protectedName(name) {
+			return nil, nil, "", errors.New("path is unavailable")
+		}
+	}
+	for _, v := range localVolumes() {
+		if v.ID != ref.Volume {
+			continue
+		}
+		current, err := os.Open(v.Path)
+		if err != nil {
+			break
+		}
+		info, err := current.Stat()
+		if err != nil || !info.IsDir() || !tree.allowed(v.Path, info) {
+			_ = current.Close()
+			break
+		}
+		location := v.Path
+		for _, name := range ref.Path {
+			if !info.IsDir() {
+				_ = current.Close()
+				return nil, nil, "", errors.New("path is unavailable")
+			}
+			location = filepath.Join(location, name)
+			next, nextInfo, err := tree.openChild(current, name, location, info)
+			_ = current.Close()
+			if err != nil {
+				return nil, nil, "", err
+			}
+			current, info = next, nextInfo
+		}
+		return current, info, location, nil
+	}
+	return nil, nil, "", errors.New("volume is unavailable")
+}
+
+func (tree fileTree) openChild(parent *os.File, name, path string, parentInfo os.FileInfo) (*os.File, os.FileInfo, error) {
+	file, err := openChild(parent, name)
+	if err != nil {
+		if errors.Is(err, excludedFile) {
+			return nil, nil, excludedFile
+		}
+		return nil, nil, errors.New("path is unavailable")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, errors.New("path is unavailable")
+	}
+	if !sameVolume(parentInfo, info) || !tree.allowed(path, info) {
+		_ = file.Close()
+		return nil, nil, excludedFile
+	}
+	return file, info, nil
+}
+
+func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error) {
+	if req.Volume == "" && len(req.Path) == 0 {
+		return listing{Volumes: localVolumes()}, nil
+	}
+	file, info, path, err := tree.open(req.fileRef)
+	if err != nil {
+		return listing{}, err
+	}
+	defer file.Close()
+	if !info.IsDir() {
+		return listing{}, errors.New("choose a folder to browse")
+	}
+	items := make([]entry, 0, pageSize)
+	count := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return listing{}, err
+		}
+		chunk, readErr := file.ReadDir(256)
+		for _, item := range chunk {
+			count++
+			if count > maxTreeEntries {
+				return listing{}, errors.New("folder contains too many entries to list")
+			}
+			name := item.Name()
+			if name <= req.After || !localComponent(name) || protectedName(name) ||
+				item.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				continue
+			}
+			// Open metadata relative to the directory already checked above.
+			child, itemInfo, err := tree.openChild(file, name, filepath.Join(path, name), info)
+			if err == nil {
+				_ = child.Close()
+				items = append(items, entry{name, itemInfo.IsDir(), itemInfo.Size(), itemInfo.ModTime()})
+			}
+		}
+		if len(items) > pageSize {
+			sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+			items = items[:min(pageSize+1, len(items))]
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return listing{}, errors.New("unable to read folder")
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	var next string
+	if len(items) > pageSize {
+		items = items[:pageSize]
+		next = items[len(items)-1].Name
+	}
+	return listing{Entries: items, Next: next}, nil
+}
+
+func uniqueName(name string, taken map[string]bool) string {
+	candidate := name
+	for i := 2; taken[portableKey(candidate)]; i++ {
+		ext := filepath.Ext(name)
+		candidate = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext)
+	}
+	taken[portableKey(candidate)] = true
+	return candidate
+}

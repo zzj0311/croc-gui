@@ -1,0 +1,98 @@
+name: Go and desktop releases
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: go vet ./...
+
+  build:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            system: windows
+          - runner: ubuntu-24.04
+            system: linux
+          - runner: macos-15
+            system: darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build packages
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/crocgui-dist
+          TARGET_OS: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args=(-version "$GITHUB_REF_NAME"); fi
+          for arch in amd64 arm64; do
+            go run ./cmd/package -target "$TARGET_OS/$arch" -out "$OUT" "${args[@]}"
+          done
+      - name: Run packaged transfer tests
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/crocgui-dist
+          TARGET_OS: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          arch=$(go env GOHOSTARCH)
+          label="CrocGUI-$TARGET_OS-$arch"
+          tar -xf "$OUT/$label.zip" -C "$OUT"
+          bin="$OUT/$label"
+          suffix=
+          if [[ "$TARGET_OS" == darwin ]]; then bin="$bin/Croc GUI.app/Contents/MacOS"; fi
+          if [[ "$TARGET_OS" == windows ]]; then suffix=.exe; fi
+          CROCGUI_TEST_APP="$bin/crocgui$suffix" CROCGUI_TEST_CROC="$bin/croc$suffix" go test -v -timeout 3m ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrocGUI-${{ matrix.system }}
+          path: ${{ runner.temp }}/crocgui-dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: CrocGUI-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/crocgui-assets"
+          for archive in dist/*.zip; do
+            if ! grep -Fxq "${archive##*/}" "$RUNNER_TEMP/crocgui-assets"; then
+              gh release upload "$GITHUB_REF_NAME" "$archive" --repo "$GITHUB_REPOSITORY"
+            fi
+          done

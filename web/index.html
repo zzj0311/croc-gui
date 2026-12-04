@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Croc GUI</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" aria-label="Devices">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">⇄</span><span>Croc GUI</span></div>
+      <button class="button sidebar-add" id="pair-open" type="button"><span aria-hidden="true">＋</span> Pair device</button>
+      <div class="rail-heading"><h2>Devices</h2><span id="device-count">0</span></div>
+      <nav id="devices" class="devices" aria-label="Select device"></nav>
+      <div class="local">
+        <span class="local-dot" aria-hidden="true"></span>
+        <div><strong id="local-name">This device</strong><small id="local-status">Connecting</small></div>
+        <button class="icon-button" type="button" id="settings-open" aria-label="Settings" title="Settings">⚙</button>
+      </div>
+    </aside>
+    <main>
+      <header class="page-header">
+        <div><h1 id="title">Devices</h1><p id="subtitle">Pair a device to send and browse files.</p></div>
+        <div class="header-actions">
+          <span class="status" id="route" hidden></span>
+          <button type="button" class="button secondary" id="access-open" hidden>Manage access</button>
+        </div>
+      </header>
+      <p id="connection-error" class="notice error" hidden></p>
+
+      <section class="drop-zone" id="drop" data-file-drop-target aria-labelledby="drop-title" hidden>
+        <span class="drop-icon" aria-hidden="true">↑</span>
+        <div class="drop-copy"><h2 id="drop-title">Drop to send</h2><p id="drop-detail">Files and folders go directly to this device.</p></div>
+        <div class="drop-actions">
+          <button type="button" class="button primary" id="send-files">Choose files</button>
+          <button type="button" class="button secondary" id="send-folder">Choose folder</button>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="browse-title">
+        <header class="panel-head">
+          <div><h2 id="browse-title">Remote files</h2><nav id="breadcrumbs" class="breadcrumbs" aria-label="Current folder"></nav></div>
+          <div class="panel-actions">
+            <button type="button" class="button secondary" id="refresh" hidden>Refresh</button>
+            <button type="button" class="button primary" id="fetch" hidden disabled>Fetch</button>
+          </div>
+        </header>
+        <div id="file-browser" class="panel-body" aria-live="polite"></div>
+      </section>
+
+      <section class="panel transfer-panel" aria-labelledby="transfers-title">
+        <header class="panel-head"><div><h2 id="transfers-title">Transfers</h2></div><span id="active-count" class="muted"></span></header>
+        <div id="transfers" class="panel-body" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" role="status" class="toast" hidden></div>
+
+  <dialog id="pair-dialog">
+    <div class="dialog-head"><h2>Pair a device</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p>Share your invite through a channel you trust. Each device approves the other’s invite.</p>
+    <label for="my-invite">Your invite</label>
+    <div class="field-row"><input id="my-invite" readonly spellcheck="false"><button type="button" class="button secondary" id="copy-invite">Copy</button></div>
+    <label for="peer-invite">Invite from the other device</label>
+    <textarea id="peer-invite" rows="3" placeholder="crocgui1:…" spellcheck="false"></textarea>
+    <div id="pair-preview" class="notice" hidden></div>
+    <p id="pair-error" class="field-message" role="alert"></p>
+    <div class="dialog-actions"><button type="button" class="button secondary close">Cancel</button><button type="button" class="button primary" id="review-invite">Review invite</button></div>
+  </dialog>
+
+  <dialog id="access-dialog">
+    <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="access-peer"></p>
+    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse readable local volumes and fetch files without a prompt.</small></span></label>
+    <p class="muted">Files sent by this paired device are saved automatically to your receive folder.</p>
+    <p id="access-error" class="field-message" role="alert"></p>
+    <div class="dialog-actions split"><button type="button" class="button danger" id="unpair">Unpair device</button><button type="button" class="button primary" id="access-save">Save access</button></div>
+  </dialog>
+
+  <dialog id="settings-dialog">
+    <div class="dialog-head"><h2>Settings</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <label for="device-name">Device name</label>
+    <input id="device-name" maxlength="100">
+    <label for="receive-dir">Receive folder</label>
+    <input id="receive-dir" spellcheck="false">
+    <div class="settings-divider">
+      <h3>Croc relay</h3>
+      <p>Used when two paired devices can’t connect directly.</p>
+      <label for="relay-address">Relay address</label>
+      <input id="relay-address" placeholder="relay.example.net:9009" spellcheck="false">
+      <label for="relay-password">Relay password</label>
+      <input id="relay-password" type="password" autocomplete="new-password">
+      <label class="check" id="clear-password-row" hidden><input id="clear-password" type="checkbox"> Clear saved password</label>
+    </div>
+    <label class="check"><input id="auto-start" type="checkbox"> Start at login</label>
+    <div class="settings-divider">
+      <h3>Updates <span id="app-version" class="muted"></span></h3>
+      <label for="github-token">GitHub release token</label>
+      <input id="github-token" type="password" autocomplete="new-password" placeholder="Repository Contents read token">
+      <label class="check" id="clear-github-token-row" hidden><input id="clear-github-token" type="checkbox"> Clear saved token</label>
+      <div class="dialog-actions">
+        <button type="button" class="button secondary" id="check-update">Check for updates</button>
+        <button type="button" class="button primary" id="install-update" hidden>Install and restart</button>
+      </div>
+      <p id="update-message" class="field-message" role="status"></p>
+    </div>
+    <p id="settings-message" class="field-message" role="status"></p>
+    <div class="dialog-actions split">
+      <button type="button" class="button secondary" id="quit">Quit Croc GUI</button>
+      <div><button type="button" class="button secondary" id="test-relay">Test relay</button><button type="button" class="button primary" id="settings-save">Save</button></div>
+    </div>
+  </dialog>
+</body>
+</html>

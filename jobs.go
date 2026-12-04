@@ -1,0 +1,339 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	jobLimit    = 8
+	jobLifetime = 24 * time.Hour
+)
+
+type jobView struct {
+	ID          string    `json:"id"`
+	Peer        string    `json:"peer"`
+	Kind        string    `json:"kind"`
+	Name        string    `json:"name"`
+	State       string    `json:"state"`
+	Route       route     `json:"route,omitempty"`
+	Percent     int       `json:"percent"`
+	Bytes       int64     `json:"bytes"`
+	Created     time.Time `json:"created"`
+	Message     string    `json:"message,omitempty"`
+	Destination string    `json:"destination,omitempty"`
+	Retry       bool      `json:"retry"`
+}
+
+type job struct {
+	jobView
+	ctx      context.Context
+	cancel   context.CancelFunc
+	dir      string
+	plan     *sourcePlan
+	finished time.Time
+	updated  time.Time
+	running  bool
+	refs     []fileRef
+	remoteID string
+	attempt  *receiveAttempt
+}
+
+type remoteKey struct{ peer, id string }
+
+type jobs struct {
+	ctx    context.Context
+	store  *store
+	tree   fileTree
+	links  *links
+	binary string
+	worker string
+	work   string
+
+	mu      sync.Mutex
+	tasks   sync.WaitGroup
+	items   map[string]*job
+	remote  map[remoteKey]*job
+	closing bool
+}
+
+func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
+	m := &jobs{
+		ctx: ctx, store: s, tree: fileTree{stateDir: s.dir}, binary: binary, work: work,
+		items: make(map[string]*job), remote: make(map[remoteKey]*job),
+	}
+	go m.reap()
+	return m
+}
+
+func terminal(state string) bool {
+	return state == "complete" || state == "failed" || state == "cancelled"
+}
+
+func (m *jobs) newLocked(peerID, kind, name, state string) (*job, error) {
+	if m.closing || m.ctx.Err() != nil {
+		return nil, errors.New("the app is closing")
+	}
+	if _, paired := m.store.snapshot().Peers[peerID]; !paired {
+		return nil, errors.New("pair with this device first")
+	}
+	if m.binary == "" {
+		return nil, errors.New("bundled croc " + crocVersion + " is unavailable")
+	}
+	running := 0
+	for _, j := range m.items {
+		if !terminal(j.State) {
+			running++
+		}
+	}
+	if running >= jobLimit {
+		return nil, errors.New("transfer queue is full")
+	}
+	id := randomID()
+	ctx, cancel := context.WithCancel(m.ctx)
+	now := time.Now()
+	j := &job{
+		jobView: jobView{ID: id, Peer: peerID, Kind: kind, Name: name, State: state, Percent: -1, Created: now},
+		ctx:     ctx, cancel: cancel, dir: filepath.Join(m.work, id),
+		updated: now,
+	}
+	m.items[id] = j
+	return j, nil
+}
+
+func (m *jobs) views() []jobView {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := make([]jobView, 0, len(m.items))
+	for _, j := range m.items {
+		view := j.jobView
+		view.Retry = (j.State == "failed" || j.State == "cancelled") &&
+			((j.Kind == "send" && j.plan != nil && !j.running && j.Message != errSourceChanged.Error()) || j.Kind == "fetch")
+		result = append(result, view)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Created.After(result[j].Created) })
+	return result
+}
+
+func (m *jobs) describe(j *job, state string, via route, progress int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !terminal(j.State) && j.ctx.Err() == nil {
+		j.State, j.Route, j.Percent = state, via, progress
+		j.updated = time.Now()
+	}
+}
+
+func (m *jobs) finishLocked(j *job, err error, destination string) {
+	if terminal(j.State) {
+		return
+	}
+	if j.ctx.Err() != nil {
+		j.State, j.Message = "cancelled", ""
+	} else if err != nil {
+		j.State, j.Message = "failed", err.Error()
+	} else {
+		j.State, j.Percent, j.Destination = "complete", 100, destination
+	}
+	j.finished = time.Now()
+	j.cancel()
+}
+
+func (m *jobs) finish(j *job, err error, destination string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finishLocked(j, err, destination)
+}
+
+func (m *jobs) workerLocked(run func()) {
+	m.tasks.Go(run)
+}
+
+func (m *jobs) close() {
+	m.mu.Lock()
+	m.closing = true
+	for _, j := range m.items {
+		j.cancel()
+	}
+	m.mu.Unlock()
+	m.tasks.Wait()
+}
+
+func (m *jobs) reap() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case now := <-ticker.C:
+			var dirs []string
+			m.mu.Lock()
+			for id, j := range m.items {
+				if terminal(j.State) && now.Sub(j.finished) > jobLifetime &&
+					!j.running && (j.attempt == nil || j.attempt.finished()) {
+					delete(m.items, id)
+					for key, item := range m.remote {
+						if item == j {
+							delete(m.remote, key)
+						}
+					}
+					dirs = append(dirs, j.dir)
+					continue
+				}
+				if j.State == "waiting" && (j.attempt == nil || j.attempt.finished()) &&
+					now.Sub(j.updated) > jobLifetime {
+					m.finishLocked(j, errors.New("the other device did not start the transfer"), "")
+				}
+			}
+			m.mu.Unlock()
+			for _, dir := range dirs {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
+}
+
+func (m *jobs) cancelPeer(id string, fetchOnly bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.items {
+		if j.Peer == id && !terminal(j.State) && (!fetchOnly || j.Kind == "serve") {
+			m.cancelLocked(j)
+		}
+	}
+}
+
+func (m *jobs) cancelLocal(id string) error {
+	m.mu.Lock()
+	j := m.items[id]
+	if j == nil {
+		m.mu.Unlock()
+		return errors.New("transfer was not found")
+	}
+	if terminal(j.State) {
+		m.mu.Unlock()
+		return nil
+	}
+	m.cancelLocked(j)
+	wireID := j.ID
+	if j.Kind == "receive" || j.Kind == "serve" {
+		wireID = j.remoteID
+	}
+	peerID := j.Peer
+	m.mu.Unlock()
+	go m.notify(peerID, "cancel", wireID)
+	return nil
+}
+
+func (m *jobs) cancelLocked(j *job) {
+	j.cancel()
+	m.finishLocked(j, context.Canceled, "")
+}
+
+func (m *jobs) retry(id string) (jobView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old := m.items[id]
+	if old == nil || (old.State != "failed" && old.State != "cancelled") {
+		return jobView{}, errors.New("this transfer is unavailable for retry")
+	}
+	switch {
+	case old.Kind == "fetch":
+		return m.startFetchLocked(old.Peer, old.refs)
+	case old.Kind == "send" && old.plan != nil && !old.running && old.Message != errSourceChanged.Error():
+		j, err := m.newLocked(old.Peer, "send", old.Name, "connecting")
+		if err != nil {
+			return jobView{}, err
+		}
+		j.Bytes, j.plan = old.Bytes, old.plan
+		m.startSenderLocked(j)
+		return j.jobView, nil
+	default:
+		return jobView{}, errors.New("select the files again to retry this transfer")
+	}
+}
+
+func selectionName(first string, count int) string {
+	if count > 1 {
+		return fmt.Sprintf("%s and %d more", first, count-1)
+	}
+	return first
+}
+
+func (m *jobs) sendPaths(id string, paths []string) (jobView, error) {
+	refs, err := m.tree.localRefs(paths)
+	if err != nil {
+		return jobView{}, err
+	}
+	first := refs[0].Path
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.links.current(id, "") == nil {
+		return jobView{}, errors.New("device is offline")
+	}
+	j, err := m.newLocked(id, "send", selectionName(first[len(first)-1], len(refs)), "preparing")
+	if err != nil {
+		return jobView{}, err
+	}
+	j.refs = refs
+	m.startSenderLocked(j)
+	return j.jobView, nil
+}
+
+func validateRefs(refs []fileRef) error {
+	if len(refs) == 0 || len(refs) > 256 {
+		return errors.New("select between 1 and 256 files or folders")
+	}
+	for _, r := range refs {
+		if !validHex(r.Volume, 32) || len(r.Path) == 0 || len(r.Path) > 128 {
+			return errors.New("invalid file selection")
+		}
+		for _, component := range r.Path {
+			if component == "" || component == "." || component == ".." || len(component) > 1024 ||
+				strings.ContainsAny(component, "/\x00") || protectedName(component) {
+				return errors.New("invalid file selection")
+			}
+		}
+	}
+	return nil
+}
+
+func (m *jobs) fetch(id string, refs []fileRef) (jobView, error) {
+	if err := validateRefs(refs); err != nil {
+		return jobView{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.startFetchLocked(id, refs)
+}
+
+func (m *jobs) startFetchLocked(id string, refs []fileRef) (jobView, error) {
+	j, err := m.newLocked(id, "fetch", selectionName(refs[0].Path[len(refs[0].Path)-1], len(refs)), "waiting")
+	if err != nil {
+		return jobView{}, err
+	}
+	j.refs = slices.Clone(refs)
+	m.workerLocked(func() {
+		ctx, cancel := context.WithTimeout(j.ctx, 10*time.Second)
+		defer cancel()
+		if err := m.links.call(ctx, j.Peer, "fetch", fetchRequest{j.ID, j.refs}, nil); err != nil {
+			m.finish(j, err, "")
+		}
+	})
+	return j.jobView, nil
+}
+
+func (m *jobs) notify(peerID, method string, body any) {
+	ctx, cancel := context.WithTimeout(m.ctx, 7*time.Second)
+	defer cancel()
+	_ = m.links.call(ctx, peerID, method, body, nil)
+}

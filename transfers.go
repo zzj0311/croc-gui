@@ -1,0 +1,594 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const directUnavailable = "direct croc ports are unreachable"
+
+type fetchRequest struct {
+	ID   string    `json:"id"`
+	Refs []fileRef `json:"refs"`
+}
+
+type offer struct {
+	ID       string `json:"id"`
+	Attempt  string `json:"attempt"`
+	Fetch    string `json:"fetch,omitempty"`
+	Name     string `json:"name"`
+	Code     string `json:"code"`
+	Password string `json:"password,omitempty"`
+	Port     int    `json:"port,omitempty"`
+	Bytes    int64  `json:"bytes"`
+}
+
+type jobRequest struct {
+	ID      string `json:"id"`
+	Attempt string `json:"attempt,omitempty"`
+}
+
+type receiveResult struct {
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+}
+
+type receiveAttempt struct {
+	id     string
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	result receiveResult // Published by closing done.
+}
+
+func (a *receiveAttempt) finished() bool {
+	select {
+	case <-a.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, error) {
+	p, paired := m.store.snapshot().Peers[s.peer]
+	if !paired {
+		return nil, errors.New("device is no longer paired")
+	}
+	switch method {
+	case "ping":
+		return nil, nil
+	case "permissions":
+		return struct {
+			Read bool `json:"read"`
+		}{p.Read}, nil
+	case "relay-wake":
+		m.links.forceRelay(s.peer)
+		return nil, nil
+	case "list":
+		if !p.Read {
+			return nil, errors.New("this device has not granted you full read access")
+		}
+		var req listRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, errors.New("invalid folder request")
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+		defer cancel()
+		list, err := m.tree.list(ctx, req)
+		if !m.store.snapshot().Peers[s.peer].Read {
+			return nil, errors.New("full read access was revoked")
+		}
+		return list, err
+	case "fetch":
+		if !p.Read {
+			return nil, errors.New("this device has not granted you full read access")
+		}
+		var req fetchRequest
+		if err := json.Unmarshal(body, &req); err != nil || !validHex(req.ID, 32) {
+			return nil, errors.New("invalid fetch request")
+		}
+		if err := validateRefs(req.Refs); err != nil {
+			return nil, err
+		}
+		return nil, m.serveFetch(s.peer, req)
+	case "offer":
+		var req offer
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, errors.New("invalid file offer")
+		}
+		return nil, m.receiveOffer(s, req)
+	case "status", "abort", "end":
+		var req jobRequest
+		if err := json.Unmarshal(body, &req); err != nil || !validHex(req.ID, 32) {
+			return nil, errors.New("invalid transfer request")
+		}
+		return m.remoteAttempt(s.peer, method, req)
+	case "cancel", "fetch-error":
+		var id string
+		if err := json.Unmarshal(body, &id); err != nil || !validHex(id, 32) {
+			return nil, errors.New("invalid transfer request")
+		}
+		m.remoteCancel(s.peer, id, method == "fetch-error")
+		return nil, nil
+	default:
+		return nil, errors.New("unsupported peer operation")
+	}
+}
+
+func (m *jobs) serveFetch(id string, req fetchRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.store.snapshot().Peers[id].Read {
+		return errors.New("full read access was revoked")
+	}
+	key := remoteKey{id, req.ID}
+	if j := m.remote[key]; j != nil {
+		if j.Kind != "serve" {
+			return errors.New("transfer ID is already in use")
+		}
+		return nil
+	}
+	first := req.Refs[0].Path
+	j, err := m.newLocked(id, "serve", selectionName(first[len(first)-1], len(req.Refs)), "preparing")
+	if err != nil {
+		return err
+	}
+	j.refs, j.remoteID = req.Refs, req.ID
+	m.remote[key] = j
+	m.startSenderLocked(j)
+	return nil
+}
+
+func (m *jobs) startSenderLocked(j *job) {
+	j.running = true
+	m.workerLocked(func() {
+		defer func() {
+			m.mu.Lock()
+			j.running = false
+			m.mu.Unlock()
+		}()
+		m.sendJob(j)
+	})
+}
+
+func (m *jobs) sendJob(j *job) {
+	defer os.RemoveAll(j.dir)
+	if j.plan == nil {
+		plan, err := m.tree.plan(j.ctx, j.refs)
+		if err != nil {
+			m.finish(j, err, "")
+			m.reportFetchFailure(j)
+			return
+		}
+		m.mu.Lock()
+		j.plan, j.Bytes = plan, plan.Bytes
+		m.mu.Unlock()
+	}
+	s := m.links.current(j.Peer, "")
+	if s == nil {
+		err := errors.New("device is offline")
+		m.finish(j, err, "")
+		m.reportFetchFailure(j)
+		return
+	}
+	attempt, err := m.sendAttempt(j, s)
+	var rejected peerError
+	if err != nil && !errors.Is(err, errSourceChanged) && j.ctx.Err() == nil && s.route == directRoute &&
+		(!errors.As(err, &rejected) || string(rejected) == directUnavailable) &&
+		m.store.snapshot().Relay.Address != "" {
+		m.describe(j, "connecting", relayRoute, -1)
+		m.links.forceRelay(j.Peer)
+		m.notify(j.Peer, "relay-wake", nil)
+		ctx, cancel := context.WithTimeout(j.ctx, 40*time.Second)
+		via, routeErr := m.links.waitRoute(ctx, j.Peer, relayRoute)
+		cancel()
+		if routeErr == nil {
+			if attempt != "" {
+				var previous receiveResult
+				ctx, cancel := context.WithTimeout(j.ctx, 7*time.Second)
+				routeErr = via.call(ctx, "abort", jobRequest{j.ID, attempt}, &previous)
+				cancel()
+				if routeErr == nil && previous.State == "complete" {
+					m.finish(j, nil, "")
+					return
+				}
+			}
+			if routeErr == nil {
+				attempt, err = m.sendAttempt(j, via)
+			} else {
+				err = routeErr
+			}
+		} else {
+			err = errors.New("direct file transfer failed and the relay could not reach the device")
+		}
+	}
+	if err != nil {
+		m.reportFetchFailure(j)
+		m.notify(j.Peer, "end", jobRequest{j.ID, attempt})
+	}
+	m.finish(j, err, "")
+}
+
+func (m *jobs) reportFetchFailure(j *job) {
+	if j.Kind == "serve" {
+		m.notify(j.Peer, "fetch-error", j.remoteID)
+	}
+}
+
+func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
+	if err := j.ctx.Err(); err != nil {
+		return "", err
+	}
+	if j.Kind == "serve" && !m.store.snapshot().Peers[j.Peer].Read {
+		return "", errors.New("full read access was revoked")
+	}
+	ctx, cancel := context.WithCancel(j.ctx)
+	defer cancel()
+	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes}
+	if j.Kind == "serve" {
+		req.Fetch = j.remoteID
+	}
+	cfg := m.store.snapshot().Relay
+	base := 0
+	if s.route == directRoute {
+		var err error
+		base, err = chooseCrocPort()
+		if err != nil {
+			return "", err
+		}
+		req.Password = randomID()
+		cfg = relayConfig{Password: req.Password}
+	} else if cfg.Address != "" {
+		cfg.Address = s.conn.RemoteAddr().String()
+	}
+	m.describe(j, "connecting", s.route, -1)
+	work := filepath.Join(j.dir, req.Attempt)
+	p, err := m.startSourceWorker(ctx, j, crocSpec{
+		Work: work, Code: req.Code, Route: s.route, Relay: cfg,
+		Port: base, Progress: func(percent int) { m.describe(j, "transferring", s.route, percent) },
+	})
+	if err != nil {
+		return "", err
+	}
+	defer func() { cancel(); <-p.done; _ = os.RemoveAll(work) }()
+	if s.route == directRoute {
+		req.Port, err = localCrocReady(ctx, p, base, req.Password)
+		if err != nil {
+			return "", err
+		}
+	}
+	offerCtx, stop := context.WithTimeout(j.ctx, 12*time.Second)
+	err = s.call(offerCtx, "offer", req, nil)
+	stop()
+	if err != nil {
+		if errors.As(err, new(peerError)) {
+			return "", err
+		}
+		return req.Attempt, err // The remote side may have received the offer.
+	}
+	m.mu.Lock()
+	if j.State == "connecting" && j.ctx.Err() == nil {
+		j.State = "transferring"
+	}
+	m.mu.Unlock()
+	request := jobRequest{j.ID, req.Attempt}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	processDone := p.done
+	var senderErr error
+	var finalTimer <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return req.Attempt, ctx.Err()
+		case <-processDone:
+			senderErr = p.err
+			if errors.Is(senderErr, errSourceChanged) {
+				return req.Attempt, senderErr
+			}
+			processDone = nil
+			finalTimer = time.After(15 * time.Second)
+		case <-finalTimer:
+			if senderErr != nil {
+				return req.Attempt, senderErr
+			}
+			return req.Attempt, errors.New("did not receive the destination's completion confirmation")
+		case <-ticker.C:
+			var result receiveResult
+			poll, stop := context.WithTimeout(ctx, 4*time.Second)
+			err := m.links.call(poll, j.Peer, "status", request, &result)
+			stop()
+			if err != nil {
+				if !s.alive() && s.route == directRoute {
+					return req.Attempt, errors.New("direct control connection was lost")
+				}
+				continue
+			}
+			switch result.State {
+			case "complete":
+				return req.Attempt, nil
+			case "failed", "cancelled":
+				if result.Message == "" {
+					result.Message = "the receiving device stopped the transfer"
+				}
+				return req.Attempt, errors.New(result.Message)
+			}
+		}
+	}
+}
+
+func (m *jobs) receiveOffer(s *session, req offer) error {
+	if !validHex(req.ID, 32) || !validHex(req.Attempt, 32) || !validCode(req.Code) ||
+		req.Name == "" || len(req.Name) > 1200 || req.Bytes < 0 ||
+		(req.Fetch != "" && !validHex(req.Fetch, 32)) {
+		return errors.New("invalid file offer")
+	}
+	cfg := m.store.snapshot().Relay
+	var endpoint string
+	if s.route == directRoute {
+		if req.Port < 1 || req.Port > 65535 || !validHex(req.Password, 32) {
+			return errors.New("invalid direct file endpoint")
+		}
+		host, _, err := net.SplitHostPort(s.conn.RemoteAddr().String())
+		if err != nil {
+			return errors.New(directUnavailable)
+		}
+		endpoint = net.JoinHostPort(host, strconv.Itoa(req.Port))
+		cfg = relayConfig{Password: req.Password}
+		if !directDataReachable(m.ctx, endpoint, req.Password) {
+			return errors.New(directUnavailable)
+		}
+	} else if cfg.Address != "" {
+		cfg.Address = s.conn.RemoteAddr().String()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, paired := m.store.snapshot().Peers[s.peer]; !paired || m.closing {
+		return errors.New("device is no longer paired")
+	}
+	key := remoteKey{s.peer, req.ID}
+	j := m.remote[key]
+	if j == nil {
+		if req.Fetch != "" {
+			j = m.items[req.Fetch]
+			if j == nil || j.Peer != s.peer || j.Kind != "fetch" || terminal(j.State) ||
+				(j.remoteID != "" && j.remoteID != req.ID) {
+				return errors.New("fetch is no longer pending")
+			}
+		} else {
+			var err error
+			j, err = m.newLocked(s.peer, "receive", req.Name, "connecting")
+			if err != nil {
+				return err
+			}
+		}
+		j.remoteID = req.ID
+		m.remote[key] = j
+	}
+	if (j.Kind != "receive" && j.Kind != "fetch") || j.ctx.Err() != nil {
+		return errors.New("transfer is no longer pending")
+	}
+	if j.attempt != nil {
+		if j.attempt.id == req.Attempt {
+			return nil
+		}
+		if !j.attempt.finished() {
+			return errors.New("the previous transfer attempt is still active")
+		}
+	}
+	ctx, cancel := context.WithCancel(j.ctx)
+	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
+	destination := m.store.snapshot().ReceiveDir
+	m.workerLocked(func() { m.runReceive(j, a, s.route, cfg, endpoint, req, destination) })
+	return nil
+}
+
+func directDataReachable(ctx context.Context, endpoint, password string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cfg := relayConfig{Address: endpoint, Password: password}
+	c, ports, err := joinRelay(ctx, cfg, "crocgui-data-probe-"+randomID())
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	host, _, _ := net.SplitHostPort(endpoint)
+	portList := strings.Split(ports, ",")
+	if len(portList) == 0 || len(portList) > 16 {
+		return false
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	for _, port := range portList {
+		address := net.JoinHostPort(host, port)
+		if !validRelayAddress(address) {
+			return false
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+	}
+	return true
+}
+
+func (m *jobs) runReceive(j *job, a *receiveAttempt, via route, cfg relayConfig, endpoint string, req offer, destination string) {
+	path, err := m.receivePayload(j, a, via, cfg, endpoint, req, destination)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer close(a.done)
+	defer a.cancel()
+	switch {
+	case err == nil:
+		a.result.State = "complete"
+		m.finishLocked(j, nil, path)
+	case a.ctx.Err() != nil:
+		a.result.State = "cancelled"
+		if !terminal(j.State) {
+			j.State, j.Percent = "waiting", -1
+		}
+	default:
+		a.result = receiveResult{"failed", err.Error()}
+		if !terminal(j.State) {
+			j.State, j.Message = "waiting", err.Error()
+		}
+	}
+	if a.result.State != "complete" && !terminal(j.State) {
+		time.AfterFunc(90*time.Second, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if j.attempt == a && j.State == "waiting" {
+				m.finishLocked(j, errors.New("the sender disconnected before retrying"), "")
+			}
+		})
+	}
+}
+
+func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayConfig, endpoint string, req offer, destination string) (string, error) {
+	if err := os.MkdirAll(destination, 0700); err != nil {
+		return "", errors.New("the receive folder is unavailable")
+	}
+	dir, err := os.MkdirTemp(destination, incomingPrefix)
+	if err != nil {
+		return "", errors.New("unable to create a temporary receive folder")
+	}
+	record := ""
+	defer func() {
+		if err := os.RemoveAll(dir); err == nil && record != "" {
+			_ = os.Remove(record)
+		}
+	}()
+	if err := makePrivateDir(dir); err != nil {
+		return "", errors.New("unable to protect the temporary receive folder")
+	}
+	record, err = recordIncoming(m.work, dir, randomID())
+	if err != nil {
+		return "", errors.New("unable to track the temporary receive folder")
+	}
+	inbox := filepath.Join(dir, "inbox")
+	if err := os.Mkdir(inbox, 0700); err != nil {
+		return "", errors.New("unable to create the temporary receive folder")
+	}
+	p, err := startCroc(a.ctx, crocSpec{
+		Binary: m.binary, Work: filepath.Join(dir, "croc"), Code: req.Code,
+		Route: via, Relay: cfg, Endpoint: endpoint, Output: inbox,
+		Progress: func(percent int) { m.describe(j, "transferring", via, percent) },
+	})
+	if err != nil {
+		return "", err
+	}
+	<-p.done
+	if p.err != nil {
+		return "", p.err
+	}
+	payload := filepath.Join(inbox, "payload")
+	if err := validatePayload(payload, req.Bytes); err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a.ctx.Err() != nil || j.ctx.Err() != nil || m.store.snapshot().Peers[j.Peer].ID == "" {
+		return "", context.Canceled
+	}
+	name := time.Now().Format("2006-01-02 150405") + " - " + j.ID[:8]
+	published := filepath.Join(destination, name)
+	if err := publishPayload(payload, published); err != nil {
+		return "", errors.New("unable to publish files in the receive folder")
+	}
+	// Publication and the successful state share the lock with cancellation.
+	m.finishLocked(j, nil, published)
+	return published, nil
+}
+
+func validatePayload(path string, size int64) error {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("croc did not produce the expected transfer folder")
+	}
+	var n int64
+	count := 0
+	err = filepath.WalkDir(path, func(path string, item fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		count++
+		if count > maxTreeEntries+1 || protectedName(item.Name()) ||
+			item.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return errors.New("received folder contains an unsupported entry")
+		}
+		if !item.IsDir() {
+			info, err := item.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Size() > size-n {
+				return errors.New("received file sizes do not match the offer")
+			}
+			n += info.Size()
+		}
+		return nil
+	})
+	if err != nil || n != size {
+		return errors.New("received files do not match the offer")
+	}
+	return nil
+}
+
+func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, error) {
+	m.mu.Lock()
+	j := m.remote[remoteKey{id, req.ID}]
+	if j == nil || (j.Kind != "fetch" && j.Kind != "receive") {
+		m.mu.Unlock()
+		return receiveResult{}, nil
+	}
+	a := j.attempt
+	if a == nil || (req.Attempt != "" && a.id != req.Attempt) {
+		m.mu.Unlock()
+		return receiveResult{}, nil
+	}
+	if method == "end" && !terminal(j.State) {
+		m.finishLocked(j, errors.New("the sending device could not finish this transfer"), "")
+	}
+	if method == "abort" {
+		a.cancel()
+	}
+	m.mu.Unlock()
+	if method == "abort" {
+		select {
+		case <-a.done:
+		case <-time.After(6 * time.Second):
+			return receiveResult{}, errors.New("the previous transfer did not stop")
+		}
+	}
+	if a.finished() {
+		return a.result, nil
+	}
+	return receiveResult{State: "transferring"}, nil
+}
+
+func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.items[id]
+	if j == nil || j.Peer != peerID {
+		j = m.remote[remoteKey{peerID, id}]
+	}
+	if j == nil || terminal(j.State) {
+		return
+	}
+	if fetchError {
+		if j.Kind == "fetch" && j.ID == id {
+			m.finishLocked(j, fmt.Errorf("the source could not prepare or transfer the selection"), "")
+		}
+	} else {
+		m.cancelLocked(j)
+	}
+}

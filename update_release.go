@@ -1,0 +1,183 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"crocgui/internal/releaseinfo"
+)
+
+const maxUpdateArchive = 128 << 20
+const githubReleaseAPI = "https://api.github.com/repos/" + releaseinfo.Repository + "/releases/"
+
+type releaseAsset struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	Digest string `json:"digest"`
+	State  string `json:"state"`
+}
+
+type githubRelease struct {
+	Tag        string         `json:"tag_name"`
+	Draft      bool           `json:"draft"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []releaseAsset `json:"assets"`
+}
+
+type updateView struct {
+	Installed string `json:"installed"`
+	Latest    string `json:"latest"`
+	Available bool   `json:"available"`
+}
+
+func stableVersion(s string) ([3]uint64, bool) {
+	var version [3]uint64
+	if !strings.HasPrefix(s, "v") {
+		return version, false
+	}
+	parts := strings.Split(strings.TrimPrefix(s, "v"), ".")
+	if len(parts) != len(version) {
+		return version, false
+	}
+	for i, field := range parts {
+		n, err := strconv.ParseUint(field, 10, 32)
+		if err != nil || strconv.FormatUint(n, 10) != field {
+			return version, false
+		}
+		version[i] = n
+	}
+	return version, true
+}
+
+func newerRelease(current, candidate string) bool {
+	old, oldOK := stableVersion(current)
+	new, newOK := stableVersion(candidate)
+	if !oldOK || !newOK {
+		return false
+	}
+	for i := range old {
+		if old[i] != new[i] {
+			return new[i] > old[i]
+		}
+	}
+	return false
+}
+
+func packageLabel() string {
+	return "CrocGUI-" + runtime.GOOS + "-" + runtime.GOARCH
+}
+
+func releaseRequest(ctx context.Context, url, accept, token string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" {
+		return nil, errors.New("invalid GitHub release endpoint")
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", "Croc-GUI/"+releaseinfo.Version)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{
+		Timeout: 3 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			host := req.URL.Host
+			if len(via) > 4 || req.URL.Scheme != "https" ||
+				(host != "api.github.com" && host != "release-assets.githubusercontent.com" && host != "objects.githubusercontent.com") {
+				return errors.New("unexpected GitHub download redirect")
+			}
+			if host != "api.github.com" {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
+	return client.Do(req)
+}
+
+func latestUpdate(ctx context.Context, token string) (updateView, releaseAsset, error) {
+	view := updateView{Installed: releaseinfo.Version}
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	response, err := releaseRequest(checkCtx, githubReleaseAPI+"latest", "application/vnd.github+json", token)
+	if err != nil {
+		return view, releaseAsset{}, errors.New("could not reach GitHub Releases")
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return view, releaseAsset{}, errors.New("GitHub could not open the release. A private release needs a repository Contents read token")
+	case http.StatusOK:
+	default:
+		return view, releaseAsset{}, fmt.Errorf("GitHub release check returned HTTP %d", response.StatusCode)
+	}
+	var release githubRelease
+	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&release); err != nil {
+		return view, releaseAsset{}, errors.New("invalid response from GitHub Releases")
+	}
+	if _, ok := stableVersion(release.Tag); !ok || release.Draft || release.Prerelease {
+		return view, releaseAsset{}, errors.New("GitHub did not return a stable Croc GUI release")
+	}
+	view.Latest = release.Tag
+	if !newerRelease(view.Installed, view.Latest) {
+		return view, releaseAsset{}, nil
+	}
+	for _, asset := range release.Assets {
+		if asset.Name == packageLabel()+".zip" && asset.ID > 0 && asset.State == "uploaded" &&
+			asset.Size > 0 && asset.Size <= maxUpdateArchive && assetSHA(asset) != "" {
+			view.Available = true
+			return view, asset, nil
+		}
+	}
+	return view, releaseAsset{}, errors.New("the new release has no verified package for this computer")
+}
+
+func assetSHA(asset releaseAsset) string {
+	digest, ok := strings.CutPrefix(asset.Digest, "sha256:")
+	if !ok || !validHex(digest, 64) {
+		return ""
+	}
+	return digest
+}
+
+func downloadUpdate(ctx context.Context, asset releaseAsset, token, dest string) error {
+	url := githubReleaseAPI + "assets/" + strconv.FormatInt(asset.ID, 10)
+	response, err := releaseRequest(ctx, url, "application/octet-stream", token)
+	if err != nil {
+		return errors.New("could not download the update archive")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("GitHub download returned HTTP %d", response.StatusCode)
+	}
+	if response.ContentLength >= 0 && response.ContentLength != asset.Size {
+		return errors.New("the update archive size does not match GitHub")
+	}
+	file, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, asset.Size+1))
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || n != asset.Size || hex.EncodeToString(hash.Sum(nil)) != assetSHA(asset) {
+		_ = os.Remove(dest)
+		return errors.New("the downloaded update did not match GitHub's SHA-256 and size")
+	}
+	return nil
+}

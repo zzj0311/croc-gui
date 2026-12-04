@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Croc GUI Quick Drop</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/quick.js" defer></script>
+</head>
+<body class="quick-window">
+  <label for="quick-peer">Send to</label>
+  <select id="quick-peer"><option value="">Choose a device</option></select>
+  <section class="drop-zone" data-file-drop-target aria-labelledby="quick-drop-title">
+    <span class="drop-icon" aria-hidden="true">↑</span>
+    <div class="drop-copy"><h2 id="quick-drop-title">Drop files or folders</h2><p>Files send as soon as a device is selected.</p></div>
+  </section>
+  <ul class="quick-files" id="quick-files"></ul>
+  <p id="quick-message" class="muted" role="status"></p>
+</body>
+</html>

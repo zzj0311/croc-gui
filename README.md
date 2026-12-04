@@ -1,0 +1,55 @@
+# Croc GUI
+
+Croc GUI sends and fetches files on Windows, Linux, and macOS. It opens a desktop dashboard and stays available in the tray or menu bar after you close either window.
+
+## Install and pair
+
+1. Extract the archive for your OS and architecture. Keep the bundled executables together. Open **crocgui.exe** on Windows, **Croc GUI.app** on macOS, or **crocgui** on Linux. On Linux, the tray needs a desktop with StatusNotifierItem support. The dashboard also has a Quit button under **Settings**.
+2. Open **Pair device** on both computers. Exchange the invites through a channel you trust, review the other device’s name and fingerprint, then approve it on each computer. Nearby devices appear on the same LAN. The invite exchange also works remotely.
+3. To use the existing relay across networks, enter the same relay address and password on both devices in **Settings**. Select **Test relay** to check the control port, data ports, and a small file transfer. Croc GUI automatically prefers LAN when both devices are reachable directly.
+
+Drop files or folders onto a paired device in the dashboard, or use the native file and folder pickers. For a smaller window, open **Quick Drop** from the tray. Select an online peer and drop files in either order. The transfer starts as soon as both are set.
+
+For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
+
+To let a peer fetch from this computer, open **Manage access** for that peer and enable **Full read access**. The peer can then browse local volumes and fetch any readable file or folder without asking again. The grant is one-way and can be revoked at any time. The file browser excludes symbolic links, special files, app data, and croc-protected paths. Both devices must remain online for a transfer.
+
+LAN discovery uses mDNS on the local segment. Direct connections require inbound TCP access to the companion and to the bundled croc sender on that network. If those connections are blocked and both devices can reach the configured relay, Croc GUI uses the relay instead. Use the private-network firewall rules for the two executables on Windows.
+
+## Update
+
+Open **Settings → Updates → Check for updates**. Croc GUI selects the GitHub release archive for your OS and architecture, verifies GitHub’s SHA-256 digest, and installs it when you choose **Install and restart**. Finish active transfers first. The installation directory must be writable by your account.
+
+For the private GitHub repository, enter a fine-grained token limited to **Contents: read** on `zzj0311/croc-gui`. The token is stored with the local app settings and sent only to GitHub’s API.
+
+## Build
+
+Use Go 1.27.4. Build an archive from the project root. The packaging command builds the Wails desktop app with a small sender-only overlay on croc 11.6.8. It also bundles the stock croc CLI for receiving and diagnostics.
+
+```sh
+go run ./cmd/package
+go run ./cmd/package -target linux/amd64
+go run ./cmd/package -target darwin/arm64
+```
+
+Builds support Windows, Linux, and macOS on amd64 and arm64. Archives go in `dist/`. Building on macOS ad-hoc signs the app locally. The archives are development builds without a distribution signature or notarization.
+
+The desktop windows use your platform WebView. Windows uses WebView2, macOS uses the system WebKit, and Linux uses GTK4 with WebKitGTK 6.0. The Go workflow checks pushes and pull requests and publishes six ZIP archives when a stable version tag is pushed.
+
+On this Windows workspace, keep build caches and packaging output outside the synced checkout. In PowerShell, use the following project-specific paths.
+
+```powershell
+$env:GOPATH = 'G:\build\croGui\gopath'
+$env:GOCACHE = 'G:\build\croGui\gocache'
+& 'G:\build\croGui\go\bin\go.exe' run ./cmd/package -out 'G:\build\croGui\dist'
+```
+
+For an isolated test instance, run the packaged executable with `-no-tray -state-dir /path/to/test-state`.
+
+## Run the tests
+
+```sh
+go test ./...
+```
+
+Set `CROCGUI_TEST_CROC` and `CROCGUI_TEST_APP` to the absolute paths of the packaged executables to include the direct and stock-relay integration tests. They start local listeners with temporary data and compare SHA-256 hashes of received files.
