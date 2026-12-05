@@ -20,7 +20,7 @@ LAN discovery uses mDNS on the local segment. Direct connections require inbound
 
 Open **Settings → Updates → Check for updates**. Croc GUI selects the GitHub release archive for your OS and architecture, verifies GitHub’s SHA-256 digest, and installs it when you choose **Install and restart**. Finish active transfers first. The installation directory must be writable by your account.
 
-For the private GitHub repository, enter a fine-grained token limited to **Contents: read** on `zzj0311/croc-gui`. The token is stored with the local app settings and sent only to GitHub’s API.
+Updates use the public [Croc GUI releases](https://github.com/zzj0311/croc-gui/releases) and work with the **GitHub release token** field empty. If you previously saved a token, select **Clear saved token** and save your settings.
 
 ## Build
 
