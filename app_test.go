@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -150,23 +149,12 @@ func TestFileTreeListsReadsAndExcludesPrivateData(t *testing.T) {
 
 func fileReference(t *testing.T, path string) fileRef {
 	t.Helper()
-	var selected volume
-	var relative string
-	for _, v := range localVolumes() {
-		part, err := filepath.Rel(v.Path, path)
-		if err == nil && part != ".." && !strings.HasPrefix(part, ".."+string(filepath.Separator)) &&
-			len(v.Path) > len(selected.Path) {
-			relative, selected = part, v
-		}
+	tree := fileTree{}
+	refs, err := tree.localRefs([]string{path})
+	if err != nil {
+		t.Fatalf("no local volume contains %s: %v", path, err)
 	}
-	if selected.ID == "" {
-		t.Fatalf("no local volume contains %s", path)
-	}
-	parts := []string{}
-	if relative != "." {
-		parts = strings.Split(filepath.ToSlash(relative), "/")
-	}
-	return fileRef{selected.ID, parts}
+	return refs[0]
 }
 
 type testDevice struct {

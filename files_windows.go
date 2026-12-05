@@ -105,6 +105,25 @@ func sameWindowsName(handle windows.Handle, name string) bool {
 		strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:n])), name)
 }
 
+// Windows can give the local picker an 8.3 alias. Expand it before the
+// handle-based walk, which still rejects junctions and protected names.
+func nativeSourcePath(name string) string {
+	short, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return name
+	}
+	long := make([]uint16, 512)
+	n, err := windows.GetLongPathName(short, &long[0], uint32(len(long)))
+	if err == nil && n >= uint32(len(long)) && n < 32768 {
+		long = make([]uint16, n)
+		n, err = windows.GetLongPathName(short, &long[0], uint32(len(long)))
+	}
+	if err != nil || n == 0 || n >= uint32(len(long)) {
+		return name
+	}
+	return windows.UTF16ToString(long[:n])
+}
+
 // Child handles cannot traverse junctions or volume mount points.
 func sameVolume(_, _ os.FileInfo) bool { return true }
 

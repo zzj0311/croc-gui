@@ -47,6 +47,7 @@ func (tree fileTree) localRefs(paths []string) ([]fileRef, error) {
 		if !filepath.IsAbs(name) {
 			return nil, errors.New("choose files from a local volume")
 		}
+		name = nativeSourcePath(filepath.Clean(name))
 		var ref fileRef
 		longest := 0
 		for _, v := range volumes {
