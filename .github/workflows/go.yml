@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing stable tag to build and publish
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -15,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -36,6 +43,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -44,28 +53,30 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/crocgui-dist
           TARGET_OS: ${{ matrix.system }}
+          RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
           args=()
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args=(-version "$GITHUB_REF_NAME"); fi
+          if [[ -n "$RELEASE_TAG" ]]; then args=(-version "$RELEASE_TAG"); fi
           for arch in amd64 arm64; do
             go run ./cmd/package -target "$TARGET_OS/$arch" -out "$OUT" "${args[@]}"
           done
       - name: Run packaged transfer tests
-        shell: bash
+        shell: pwsh
         env:
           OUT: ${{ runner.temp }}/crocgui-dist
           TARGET_OS: ${{ matrix.system }}
         run: |
-          set -euo pipefail
-          arch=$(go env GOHOSTARCH)
-          label="CrocGUI-$TARGET_OS-$arch"
-          tar -xf "$OUT/$label.zip" -C "$OUT"
-          bin="$OUT/$label"
-          suffix=
-          if [[ "$TARGET_OS" == darwin ]]; then bin="$bin/Croc GUI.app/Contents/MacOS"; fi
-          if [[ "$TARGET_OS" == windows ]]; then suffix=.exe; fi
-          CROCGUI_TEST_APP="$bin/crocgui$suffix" CROCGUI_TEST_CROC="$bin/croc$suffix" go test -v -timeout 3m ./...
+          $arch = (go env GOHOSTARCH).Trim()
+          $label = "CrocGUI-$env:TARGET_OS-$arch"
+          Expand-Archive -LiteralPath (Join-Path $env:OUT "$label.zip") -DestinationPath $env:OUT
+          $bin = Join-Path $env:OUT $label
+          if ($IsMacOS) { $bin = Join-Path $bin 'Croc GUI.app/Contents/MacOS' }
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          $env:CROCGUI_TEST_APP = Join-Path $bin "crocgui$suffix"
+          $env:CROCGUI_TEST_CROC = Join-Path $bin "croc$suffix"
+          if (-not $IsWindows) { chmod +x $env:CROCGUI_TEST_APP $env:CROCGUI_TEST_CROC }
+          go test -v -timeout 3m ./...
       - uses: actions/upload-artifact@v4
         with:
           name: CrocGUI-${{ matrix.system }}
@@ -73,7 +84,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     needs: [test, build]
     runs-on: ubuntu-24.04
     permissions:
@@ -87,12 +98,13 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/crocgui-assets"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/crocgui-assets"
           for archive in dist/*.zip; do
             if ! grep -Fxq "${archive##*/}" "$RUNNER_TEMP/crocgui-assets"; then
-              gh release upload "$GITHUB_REF_NAME" "$archive" --repo "$GITHUB_REPOSITORY"
+              gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"
             fi
           done
