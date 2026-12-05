@@ -141,6 +141,7 @@ function renderHeader() {
     byId("route").textContent = routes[peer.status];
   }
   byId("access-open").hidden = !peer?.paired;
+  byId("peer-update-open").hidden = !online(peer);
   byId("drop").hidden = !state.native || !online(peer) || !state.data?.croc;
   const target = online(peer) ? peer.id : "";
   if (state.native && target !== nativeTarget) {
@@ -467,6 +468,7 @@ function openAccess() {
   state.accessPeer = peer.id;
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
+  byId("access-update").checked = peer.update;
   byId("access-error").textContent = "";
   byId("access-dialog").showModal();
 }
@@ -474,11 +476,75 @@ function openAccess() {
 async function saveAccess(remove) {
   if (remove && !window.confirm("Unpair this device and stop its active transfers?")) return;
   try {
-    await post("peer/" + state.accessPeer, {read: byId("access-read").checked, remove});
+    await post("peer/" + state.accessPeer, {
+      read: byId("access-read").checked, update: byId("access-update").checked, remove,
+    });
     byId("access-dialog").close();
     await refreshState();
   } catch (error) {
     byId("access-error").textContent = error.message;
+  }
+}
+
+let peerUpdate;
+
+async function openPeerUpdate() {
+  const peer = selectedPeer();
+  if (!online(peer)) return;
+  const request = {path: "peer/" + peer.id + "/update", name: peer.name};
+  peerUpdate = request;
+  const message = byId("peer-update-message");
+  const install = byId("peer-update-install");
+  install.hidden = true;
+  install.disabled = false;
+  byId("peer-update-version").textContent = request.name;
+  message.textContent = "Checking device…";
+  byId("peer-update-dialog").showModal();
+  try {
+    const info = await api(request.path);
+    if (peerUpdate !== request) return;
+    byId("peer-update-version").textContent = request.name + " · " + info.installed;
+    message.textContent = info.allowed ? "The device will check GitHub and restart if an update is available."
+      : "On the receiving device, select this computer and turn on Allow remote updates under Manage access.";
+    install.hidden = !info.allowed;
+  } catch (error) {
+    if (peerUpdate === request) message.textContent = error.message;
+  }
+}
+
+async function installPeerUpdate(event) {
+  const request = peerUpdate;
+  const install = event.currentTarget;
+  const dialog = byId("peer-update-dialog");
+  const message = byId("peer-update-message");
+  install.disabled = true;
+  message.textContent = "Waiting for the device to check and download the release…";
+  try {
+    const result = await post(request.path);
+    if (peerUpdate !== request) return;
+    install.hidden = true;
+    if (!result.available) {
+      message.textContent = "The device is up to date on " + result.installed + ".";
+      return;
+    }
+    message.textContent = "Restarting into " + result.latest + "…";
+    const deadline = Date.now() + 60000;
+    while (peerUpdate === request && dialog.open && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      try {
+        const info = await api(request.path);
+        if (peerUpdate === request && info.installed === result.latest) {
+          byId("peer-update-version").textContent = request.name + " · " + info.installed;
+          message.textContent = "The device reconnected on " + info.installed + ".";
+          return;
+        }
+      } catch {}
+    }
+    if (peerUpdate === request) message.textContent = "Update started. Open this dialog again after the device reconnects.";
+  } catch (error) {
+    if (peerUpdate === request) message.textContent = error.message;
+  } finally {
+    if (peerUpdate === request) install.disabled = false;
   }
 }
 
@@ -598,6 +664,8 @@ byId("copy-invite").addEventListener("click", async () => {
 });
 byId("access-open").addEventListener("click", openAccess);
 byId("access-save").addEventListener("click", () => saveAccess(false));
+byId("peer-update-open").addEventListener("click", openPeerUpdate);
+byId("peer-update-install").addEventListener("click", installPeerUpdate);
 byId("unpair").addEventListener("click", () => saveAccess(true));
 byId("settings-open").addEventListener("click", openSettings);
 byId("settings-save").addEventListener("click", () => saveSettings(false));

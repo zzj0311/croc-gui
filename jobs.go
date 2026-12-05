@@ -50,13 +50,14 @@ type job struct {
 type remoteKey struct{ peer, id string }
 
 type jobs struct {
-	ctx    context.Context
-	store  *store
-	tree   fileTree
-	links  *links
-	binary string
-	worker string
-	work   string
+	ctx         context.Context
+	store       *store
+	tree        fileTree
+	links       *links
+	binary      string
+	worker      string
+	work        string
+	restartArgs []string
 
 	mu      sync.Mutex
 	tasks   sync.WaitGroup

@@ -37,6 +37,7 @@ type peer struct {
 	Name     string `json:"name"`
 	Exchange []byte `json:"exchange"`
 	Read     bool   `json:"read"`
+	Update   bool   `json:"update,omitempty"`
 }
 
 type settings struct {

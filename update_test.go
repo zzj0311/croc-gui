@@ -2,10 +2,112 @@ package main
 
 import (
 	"archive/zip"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestRemoteUpdateGrantIsSeparateAndRevocable(t *testing.T) {
+	receiver, sender := testStore(t), testStore(t)
+	manager := newJobs(t.Context(), receiver, "", t.TempDir())
+	defer manager.close()
+	a := &api{store: receiver, jobs: manager, update: make(chan struct{}, 1)}
+	remote := &session{peer: sender.id}
+	if _, err := a.handlePeerRPC(remote, "update-install", []byte("null")); err == nil {
+		t.Fatal("unpaired device could request an update")
+	}
+	pairStores(t, receiver, sender, true)
+	if _, err := a.handlePeerRPC(remote, "update-install", []byte("null")); !errors.Is(err, errRemoteUpdateDenied) {
+		t.Fatalf("full read access must not allow updates: %v", err)
+	}
+	grant := func(allowed bool) {
+		t.Helper()
+		if err := receiver.update(func(cfg *settings) error {
+			p := cfg.Peers[sender.id]
+			p.Update = allowed
+			cfg.Peers[sender.id] = p
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grant(true)
+	value, err := a.handlePeerRPC(remote, "update-info", []byte("null"))
+	if err != nil || !value.(remoteUpdateInfo).Allowed {
+		t.Fatal("remote update grant was not advertised", err)
+	}
+	if _, err := a.handlePeerRPC(remote, "update-install", []byte(`{"url":"https://example.invalid/payload.zip"}`)); err == nil {
+		t.Fatal("peer provided installer input was accepted")
+	}
+	manager.mu.Lock()
+	manager.items["active"] = &job{jobView: jobView{State: "transferring"}, cancel: func() {}}
+	manager.mu.Unlock()
+	if _, err := a.handlePeerRPC(remote, "update-install", []byte("null")); err == nil || !strings.Contains(err.Error(), "active transfers") {
+		t.Fatal("a remote update could interrupt an active transfer", err)
+	}
+	manager.mu.Lock()
+	delete(manager.items, "active")
+	manager.mu.Unlock()
+	grant(false)
+	if err := manager.startUpdateWorker("missing-worker", sender.id); !errors.Is(err, errRemoteUpdateDenied) {
+		t.Fatal("revocation must stop the final install step", err)
+	}
+}
+
+func TestRemoteUpdateReplySurvivesRestart(t *testing.T) {
+	left, right := net.Pipe()
+	client := &session{conn: left, pending: make(map[string]chan packet), done: make(chan struct{})}
+	server := &session{conn: right, done: make(chan struct{})}
+	defer client.close()
+	defer server.close()
+	go client.readLoop(nil)
+	go server.readLoop(func(_ *session, _ string, _ json.RawMessage) (any, error) {
+		return afterRPCReply{body: updateView{Available: true, Latest: "v1.0.0"}, done: server.close}, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var result updateView
+	if err := client.call(ctx, "update-install", nil, &result); err != nil || result.Latest != "v1.0.0" || !result.Available {
+		t.Fatalf("lost update acknowledgement when the peer closed: %+v, %v", result, err)
+	}
+}
+
+func TestRemoteUpdateControlRoutes(t *testing.T) {
+	for _, via := range []route{directRoute, relayRoute} {
+		t.Run(string(via), func(t *testing.T) {
+			var relay relayConfig
+			if via == relayRoute {
+				relay = testStockRelay(t)
+			}
+			sender, receiver := fixtureDevice(t, "", relay), fixtureDevice(t, "", relay)
+			pairStores(t, sender.store, receiver.store, false)
+			pairStores(t, receiver.store, sender.store, true)
+			a := &api{store: receiver.store, jobs: receiver.jobs, update: make(chan struct{}, 1)}
+			receiver.links.rpc = a.handlePeerRPC
+			if via == directRoute {
+				connectFixtureDirect(t, sender, receiver)
+			} else {
+				sender.links.updateRelayWorkers(sender.store.snapshot())
+				receiver.links.updateRelayWorkers(receiver.store.snapshot())
+				waitForRoute(t, sender, receiver.store.id, relayRoute)
+			}
+			var info remoteUpdateInfo
+			err := sender.links.call(t.Context(), receiver.store.id, "update-info", nil, &info)
+			if err != nil || info.Installed == "" || info.Allowed {
+				t.Fatalf("unexpected remote update permissions over %s: %+v, %v", via, info, err)
+			}
+			if err := sender.links.call(t.Context(), receiver.store.id, "update-install", nil, nil); err != peerError(errRemoteUpdateDenied.Error()) {
+				t.Fatalf("read access allowed a remote update over %s: %v", via, err)
+			}
+		})
+	}
+}
 
 func TestUpdateOnlyAcceptsNewerStableVersions(t *testing.T) {
 	for _, tc := range []struct {

@@ -102,20 +102,23 @@ func run(parent context.Context, opt options) error {
 		binary = ""
 	}
 	manager := newJobs(ctx, s, binary, work)
+	manager.restartArgs = []string{"--state-dir", dir, "--croc=" + opt.Croc, "--peer-listen=" + opt.PeerListen,
+		fmt.Sprintf("--background=%t", opt.Background), fmt.Sprintf("--no-browser=%t", opt.NoBrowser), fmt.Sprintf("--no-tray=%t", opt.NoTray)}
 	defer manager.close()
-	links, err := startLinks(ctx, s, opt.PeerListen, manager.handleRPC)
-	if err != nil {
-		return fmt.Errorf("open LAN listener: %w", err)
-	}
-	manager.links = links
-	links.run()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("open dashboard listener: %w", err)
 	}
-	a := &api{quit: quit, store: s, links: links, jobs: manager,
+	a := &api{quit: quit, store: s, jobs: manager,
 		host: listener.Addr().String(), token: randomID() + randomID(),
 		relayTest: make(chan struct{}, 1), update: make(chan struct{}, 1)}
+	links, err := startLinks(ctx, s, opt.PeerListen, a.handlePeerRPC)
+	if err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("open LAN listener: %w", err)
+	}
+	a.links, manager.links = links, links
+	links.run()
 	if !opt.NoTray {
 		runDesktop, err := prepareDesktop(ctx, a, opt.Background || opt.NoBrowser)
 		if err != nil {

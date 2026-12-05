@@ -39,6 +39,7 @@ type deviceView struct {
 	Status string `json:"status"`
 	Paired bool   `json:"paired"`
 	Read   bool   `json:"read"`
+	Update bool   `json:"update"`
 }
 
 type configView struct {
@@ -81,6 +82,8 @@ func (a *api) makeHandler(native bool) http.Handler {
 		reply(w, view, err)
 	})
 	mux.HandleFunc("POST /api/update/install", a.installRelease)
+	mux.HandleFunc("GET /api/peer/{id}/update", a.peerUpdateInfo)
+	mux.HandleFunc("POST /api/peer/{id}/update", a.requestPeerUpdate)
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
 	mux.HandleFunc("POST /api/desktop/show", func(w http.ResponseWriter, r *http.Request) {
@@ -214,11 +217,11 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		if s := a.links.current(id, ""); s != nil {
 			status = string(s.route)
 		}
-		data.Devices = append(data.Devices, deviceView{id, p.Name, status, true, p.Read})
+		data.Devices = append(data.Devices, deviceView{ID: id, Name: p.Name, Status: status, Paired: true, Read: p.Read, Update: p.Update})
 	}
 	for _, d := range a.links.discoveries() {
 		if _, paired := cfg.Peers[d.ID]; !paired {
-			data.Devices = append(data.Devices, deviceView{d.ID, d.Name, "nearby", false, false})
+			data.Devices = append(data.Devices, deviceView{ID: d.ID, Name: d.Name, Status: "nearby"})
 		}
 	}
 	sort.Slice(data.Devices, func(i, j int) bool {
@@ -260,18 +263,19 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 			if string(saved.Exchange) != string(p.Exchange) {
 				return errors.New("the device exchange key has changed")
 			}
-			p.Read = saved.Read
+			p.Read, p.Update = saved.Read, saved.Update
 		}
 		cfg.Peers[p.ID] = p
 		return nil
 	})
-	reply(w, deviceView{ID: p.ID, Name: p.Name, Paired: true, Read: p.Read}, err)
+	reply(w, deviceView{ID: p.ID, Name: p.Name, Paired: true, Read: p.Read, Update: p.Update}, err)
 }
 
 func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Read   bool `json:"read"`
-		Remove bool `json:"remove"`
+		Read   bool  `json:"read"`
+		Update *bool `json:"update"`
+		Remove bool  `json:"remove"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -286,6 +290,9 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			delete(cfg.Peers, id)
 		} else {
 			p.Read = req.Read
+			if req.Update != nil {
+				p.Update = *req.Update
+			}
 			cfg.Peers[id] = p
 		}
 		return nil
@@ -372,30 +379,11 @@ func (a *api) installRelease(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	select {
-	case a.update <- struct{}{}:
-		defer func() { <-a.update }()
-	default:
-		reply(w, nil, errors.New("an update is already being prepared"))
+	if _, ok := stableVersion(req.Version); !ok {
+		reply(w, nil, errors.New("check for the latest update again"))
 		return
 	}
-	token := a.store.snapshot().GitHubToken
-	release, asset, err := latestUpdate(r.Context(), token)
-	if err != nil || !release.Available || release.Latest != req.Version {
-		if err == nil {
-			err = errors.New("check for the latest update again")
-		}
-		reply(w, nil, err)
-		return
-	}
-	spec, worker, err := stageUpdate(r.Context(), a.jobs, asset, token)
-	if err != nil {
-		reply(w, nil, err)
-		return
-	}
-	if err := a.jobs.startUpdateWorker(worker); err != nil {
-		_ = os.RemoveAll(spec.Staging)
-		_ = os.RemoveAll(filepath.Dir(worker))
+	if _, err := a.prepareRelease(r.Context(), req.Version, ""); err != nil {
 		reply(w, nil, err)
 		return
 	}

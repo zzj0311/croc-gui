@@ -26,6 +26,7 @@
         <div><h1 id="title">Devices</h1><p id="subtitle">Pair a device to send and browse files.</p></div>
         <div class="header-actions">
           <span class="status" id="route" hidden></span>
+          <button type="button" class="button secondary" id="peer-update-open" hidden>Update device…</button>
           <button type="button" class="button secondary" id="access-open" hidden>Manage access</button>
         </div>
       </header>
@@ -75,9 +76,17 @@
     <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="access-peer"></p>
     <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse readable local volumes and fetch files without a prompt.</small></span></label>
+    <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
     <p class="muted">Files sent by this paired device are saved automatically to your receive folder.</p>
     <p id="access-error" class="field-message" role="alert"></p>
     <div class="dialog-actions split"><button type="button" class="button danger" id="unpair">Unpair device</button><button type="button" class="button primary" id="access-save">Save access</button></div>
+  </dialog>
+
+  <dialog id="peer-update-dialog" aria-labelledby="peer-update-title">
+    <div class="dialog-head"><h2 id="peer-update-title">Update device</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="peer-update-version"></p>
+    <p id="peer-update-message" class="field-message" role="status"></p>
+    <div class="dialog-actions"><button type="button" class="button secondary close">Close</button><button type="button" class="button primary" id="peer-update-install" hidden>Install latest and restart</button></div>
   </dialog>
 
   <dialog id="settings-dialog">

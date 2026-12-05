@@ -16,9 +16,10 @@ import (
 )
 
 type installUpdate struct {
-	StateDir string
-	Staging  string
-	App      string
+	StateDir    string
+	Staging     string
+	App         string
+	RestartArgs []string
 }
 
 type updateMove struct {
@@ -131,7 +132,7 @@ func stageUpdate(ctx context.Context, m *jobs, asset releaseAsset, token string)
 	if err != nil {
 		return installUpdate{}, "", err
 	}
-	spec := installUpdate{StateDir: m.store.dir, Staging: private, App: app}
+	spec := installUpdate{StateDir: m.store.dir, Staging: private, App: app, RestartArgs: m.restartArgs}
 	parent, _, err := spec.destinations()
 	if err != nil {
 		_ = os.RemoveAll(private)
@@ -248,7 +249,11 @@ func applyUpdate(request string) error {
 		_ = os.RemoveAll(spec.Staging)
 	}
 	_ = os.WriteFile(filepath.Join(spec.StateDir, "update-status"), []byte(note), 0600)
-	cmd := exec.Command(spec.App, "--state-dir", spec.StateDir)
+	args := spec.RestartArgs
+	if len(args) == 0 {
+		args = []string{"--state-dir", spec.StateDir}
+	}
+	cmd := exec.Command(spec.App, args...)
 	restartErr := cmd.Start()
 	if restartErr == nil {
 		_ = cmd.Process.Release()
@@ -256,15 +261,31 @@ func applyUpdate(request string) error {
 	return errors.Join(err, restartErr)
 }
 
-func (m *jobs) startUpdateWorker(worker string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closing {
+func (m *jobs) updateReadyLocked() error {
+	if m.closing || m.ctx.Err() != nil {
 		return errors.New("Croc GUI is already closing")
 	}
 	for _, j := range m.items {
 		if !terminal(j.State) || j.running || j.attempt != nil && !j.attempt.finished() {
 			return errors.New("wait for active transfers to finish before installing the update")
+		}
+	}
+	return nil
+}
+
+func (m *jobs) startUpdateWorker(worker, requestedBy string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.updateReadyLocked(); err != nil {
+		return err
+	}
+	if requestedBy != "" {
+		// Keep the grant valid through Start so a concurrent revocation takes
+		// effect either before installation begins or after it has committed.
+		m.store.mu.RLock()
+		defer m.store.mu.RUnlock()
+		if !m.store.settings.Peers[requestedBy].Update {
+			return errRemoteUpdateDenied
 		}
 	}
 	cmd := exec.Command(worker, "--apply-update", filepath.Join(filepath.Dir(worker), "update.json"))

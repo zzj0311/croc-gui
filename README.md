@@ -22,6 +22,8 @@ Open **Settings → Updates → Check for updates**. Croc GUI selects the GitHub
 
 Updates use the public [Croc GUI releases](https://github.com/zzj0311/croc-gui/releases) and work with the **GitHub release token** field empty. If you previously saved a token, select **Clear saved token** and save your settings.
 
+To allow a paired computer to trigger an update, select it on the receiving device and enable **Manage access → Allow remote updates**. On the controlling computer, select the receiving device, then choose **Update device → Install latest and restart**. The receiving device downloads and verifies its own release from GitHub. Wait for transfers to finish, and install a version with remote update support on both devices before using this feature.
+
 ## Build
 
 Use Go 1.27.4. Build an archive from the project root. The packaging command builds the Wails desktop app with a small sender-only overlay on croc 11.6.8. It also bundles the stock croc CLI for receiving and diagnostics.

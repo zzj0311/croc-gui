@@ -39,6 +39,11 @@ type packet struct {
 	Error  string          `json:"error,omitempty"`
 }
 
+type afterRPCReply struct {
+	body any
+	done func()
+}
+
 type session struct {
 	peer      string
 	route     route
@@ -132,20 +137,26 @@ func (s *session) call(ctx context.Context, method string, in, out any) error {
 	if err := s.send(packet{ID: id, Method: method, Body: data}); err != nil {
 		return err
 	}
+	var msg packet
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.done:
-		return errors.New("peer disconnected")
-	case msg := <-reply:
-		if msg.Error != "" {
-			return peerError(msg.Error)
+		// The peer may close right after acknowledging a restart.
+		select {
+		case msg = <-reply:
+		default:
+			return errors.New("peer disconnected")
 		}
-		if out != nil {
-			return json.Unmarshal(msg.Body, out)
-		}
-		return nil
+	case msg = <-reply:
 	}
+	if msg.Error != "" {
+		return peerError(msg.Error)
+	}
+	if out != nil {
+		return json.Unmarshal(msg.Body, out)
+	}
+	return nil
 }
 
 type peerError string
@@ -407,6 +418,10 @@ func (s *session) readLoop(handler func(*session, string, json.RawMessage) (any,
 			go func() {
 				defer func() { <-active }()
 				result, err := handler(s, msg.Method, msg.Body)
+				if after, ok := result.(afterRPCReply); ok {
+					result = after.body
+					defer after.done()
+				}
 				resp := packet{ID: msg.ID}
 				if err != nil {
 					resp.Error = err.Error()
