@@ -119,12 +119,8 @@ func latestUpdate(ctx context.Context, token string) (updateView, releaseAsset, 
 		return view, releaseAsset{}, errors.New("could not reach GitHub Releases")
 	}
 	defer response.Body.Close()
-	switch response.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return view, releaseAsset{}, errors.New("GitHub could not open the release. A private release needs a repository Contents read token")
-	case http.StatusOK:
-	default:
-		return view, releaseAsset{}, fmt.Errorf("GitHub release check returned HTTP %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK {
+		return view, releaseAsset{}, releaseCheckError(response, token, time.Now())
 	}
 	var release githubRelease
 	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&release); err != nil {
@@ -145,6 +141,52 @@ func latestUpdate(ctx context.Context, token string) (updateView, releaseAsset, 
 		}
 	}
 	return view, releaseAsset{}, errors.New("the new release has no verified package for this computer")
+}
+
+func releaseCheckError(response *http.Response, token string, now time.Time) error {
+	switch response.StatusCode {
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		retryAfter := response.Header.Get("Retry-After")
+		exhausted := response.Header.Get("X-RateLimit-Remaining") == "0"
+		rateLimited := response.StatusCode == http.StatusTooManyRequests || exhausted || retryAfter != ""
+		if !rateLimited {
+			var result struct{ Message string }
+			if json.NewDecoder(io.LimitReader(response.Body, 8<<10)).Decode(&result) == nil {
+				rateLimited = strings.Contains(strings.ToLower(result.Message), "rate limit")
+			}
+		}
+		if !rateLimited {
+			return errors.New("GitHub denied access to the release check (HTTP 403).")
+		}
+		var retryAt time.Time
+		if seconds, err := strconv.ParseUint(retryAfter, 10, 32); err == nil {
+			retryAt = now.Add(time.Duration(seconds) * time.Second)
+		} else {
+			retryAt, _ = http.ParseTime(retryAfter)
+		}
+		if exhausted {
+			if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && time.Unix(reset, 0).After(retryAt) {
+				retryAt = time.Unix(reset, 0)
+			}
+		}
+		if wait := retryAt.Sub(now); wait > 0 {
+			if wait < time.Minute {
+				return fmt.Errorf("GitHub API rate limit reached. Try again in %s.", ((wait-1)/time.Second+1)*time.Second)
+			}
+			if wait == time.Minute {
+				return errors.New("GitHub API rate limit reached. Try again in a minute.")
+			}
+			return fmt.Errorf("GitHub API rate limit reached. Try again in about %d minutes.", (wait-1)/time.Minute+1)
+		}
+		return errors.New("GitHub API rate limit reached. Try again in a few minutes.")
+	case http.StatusUnauthorized:
+		if token != "" {
+			return errors.New("GitHub rejected the saved release token. Clear it in Settings and try again.")
+		}
+	case http.StatusNotFound:
+		return errors.New("GitHub could not find the latest Croc GUI release (HTTP 404).")
+	}
+	return fmt.Errorf("GitHub release check returned HTTP %d", response.StatusCode)
 }
 
 func assetSHA(asset releaseAsset) string {

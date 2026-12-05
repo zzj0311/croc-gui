@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +125,72 @@ func TestUpdateOnlyAcceptsNewerStableVersions(t *testing.T) {
 		if newerRelease(tc.old, tc.next) != tc.want {
 			t.Fatalf("unexpected update decision for %s to %s", tc.old, tc.next)
 		}
+	}
+}
+
+func TestReleaseCheckError(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	for _, tc := range []struct {
+		name   string
+		status int
+		header map[string]string
+		body   string
+		token  string
+		want   string
+	}{
+		{
+			name:   "exhausted anonymous quota",
+			status: http.StatusForbidden,
+			header: map[string]string{
+				"X-RateLimit-Remaining": "0",
+				"X-RateLimit-Reset":     strconv.FormatInt(now.Add(35*time.Minute).Unix(), 10),
+			},
+			want: "GitHub API rate limit reached. Try again in about 35 minutes.",
+		},
+		{
+			name:   "retry after seconds",
+			status: http.StatusTooManyRequests,
+			header: map[string]string{"Retry-After": "20"},
+			want:   "GitHub API rate limit reached. Try again in 20s.",
+		},
+		{
+			name:   "secondary limit without retry headers",
+			status: http.StatusForbidden,
+			body:   `{"message":"You have exceeded a secondary rate limit."}`,
+			want:   "GitHub API rate limit reached. Try again in a few minutes.",
+		},
+		{
+			name:   "permission denied",
+			status: http.StatusForbidden,
+			body:   `{"message":"Forbidden"}`,
+			want:   "GitHub denied access to the release check (HTTP 403).",
+		},
+		{
+			name:   "saved token rejected",
+			status: http.StatusUnauthorized,
+			token:  "test-token",
+			want:   "GitHub rejected the saved release token. Clear it in Settings and try again.",
+		},
+		{
+			name:   "missing release",
+			status: http.StatusNotFound,
+			want:   "GitHub could not find the latest Croc GUI release (HTTP 404).",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := make(http.Header)
+			for name, value := range tc.header {
+				header.Set(name, value)
+			}
+			response := &http.Response{
+				StatusCode: tc.status,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			if got := releaseCheckError(response, tc.token, now).Error(); got != tc.want {
+				t.Fatalf("release error = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

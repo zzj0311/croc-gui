@@ -744,6 +744,20 @@ byId("peer-update-open").addEventListener("click", openPeerUpdate);
 byId("peer-update-install").addEventListener("click", installPeerUpdate);
 byId("unpair").addEventListener("click", () => saveAccess(true));
 byId("settings-open").addEventListener("click", openSettings);
+const settingsDialog = byId("settings-dialog");
+let pressedSettingsBackdrop = false;
+function isSettingsBackdrop(event) {
+  if (event.target !== settingsDialog) return false;
+  const {left, right, top, bottom} = settingsDialog.getBoundingClientRect();
+  return event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom;
+}
+settingsDialog.addEventListener("pointerdown", (event) => {
+  pressedSettingsBackdrop = isSettingsBackdrop(event);
+});
+settingsDialog.addEventListener("click", (event) => {
+  if (pressedSettingsBackdrop && isSettingsBackdrop(event)) settingsDialog.close();
+  pressedSettingsBackdrop = false;
+});
 byId("settings-save").addEventListener("click", () => saveSettings(false));
 byId("test-relay").addEventListener("click", () => saveSettings(true));
 byId("quit").addEventListener("click", async () => {
