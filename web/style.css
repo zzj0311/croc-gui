@@ -101,6 +101,8 @@ dialog::backdrop { background: #18282080; }
 .dialog-head h2 { font-size: 1.25rem; }
 dialog p { color: var(--muted); line-height: 1.45; font-size: .86rem; }
 dialog label:not(.check) { display: block; margin: 12px 0 4px; font-size: .81rem; font-weight: 600; }
+dialog select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font: inherit; }
+#pair-permissions { margin-top: 12px; }
 input:not([type="checkbox"]):not([type="file"]), textarea { display: block; width: 100%; min-height: 38px; padding: 7px 9px; border: 1px solid #cbd8cb; border-radius: 8px; background: #fff; color: var(--ink); }
 textarea { resize: vertical; }
 input[readonly] { background: #f4f7f1 !important; }

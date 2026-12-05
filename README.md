@@ -5,14 +5,16 @@ Croc GUI sends and fetches files on Windows, Linux, and macOS. It opens a deskto
 ## Install and pair
 
 1. Extract the archive for your OS and architecture. Keep the bundled executables together. Open **crocgui.exe** on Windows, **Croc GUI.app** on macOS, or **crocgui** on Linux. On Linux, the tray needs a desktop with StatusNotifierItem support. The dashboard also has a Quit button under **Settings**.
-2. Open **Pair device** on both computers. Exchange the invites through a channel you trust, review the other device’s name and fingerprint, then approve it on each computer. Nearby devices appear on the same LAN. The invite exchange also works remotely.
+2. Open **Pair device** on both computers. Exchange invites, review each device’s name and fingerprint, and approve it on each computer. **Full read access** and **Allow remote updates** are checked for new pairings. You can turn either off before approval or later in **Manage access**. Nearby devices appear on the same LAN, and the invite exchange also works remotely.
 3. To use the existing relay across networks, enter the same relay address and password on both devices in **Settings**. Select **Test relay** to check the control port, data ports, and a small file transfer. Croc GUI automatically prefers LAN when both devices are reachable directly.
 
 Drop files or folders onto a paired device in the dashboard, or use the native file and folder pickers. Click the tray icon to open **Quick Drop**, a borderless popup that stays open while you switch to your file manager. Select an online peer and drop files in either order. The transfer starts as soon as both are set. Click the tray icon again, use the close button, or press Escape to dismiss the popup.
 
 For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
 
-To let a peer fetch from this computer, open **Manage access** for that peer and enable **Full read access**. The peer can then browse local volumes and fetch any readable file or folder without asking again. The grant is one-way and can be revoked at any time. The file browser excludes symbolic links, special files, app data, and croc-protected paths. Both devices must remain online for a transfer.
+**Full read access** lets a paired peer browse, fetch, and request copies of readable files on this device. You can revoke it in **Manage access**. The file browser excludes symbolic links, special files, app data, and croc-protected paths. Both transfer endpoints must remain online for a transfer.
+
+To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
 
 LAN discovery uses mDNS on the local segment. Direct connections require inbound TCP access to the companion and to the bundled croc sender on that network. If those connections are blocked and both devices can reach the configured relay, Croc GUI uses the relay instead. Use the private-network firewall rules for the two executables on Windows.
 

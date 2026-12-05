@@ -21,6 +21,7 @@ const (
 type jobView struct {
 	ID          string    `json:"id"`
 	Peer        string    `json:"peer"`
+	Target      string    `json:"target,omitempty"`
 	Kind        string    `json:"kind"`
 	Name        string    `json:"name"`
 	State       string    `json:"state"`
@@ -35,16 +36,20 @@ type jobView struct {
 
 type job struct {
 	jobView
-	ctx      context.Context
-	cancel   context.CancelFunc
-	dir      string
-	plan     *sourcePlan
-	finished time.Time
-	updated  time.Time
-	running  bool
-	refs     []fileRef
-	remoteID string
-	attempt  *receiveAttempt
+	ctx           context.Context
+	cancel        context.CancelFunc
+	dir           string
+	plan          *sourcePlan
+	finished      time.Time
+	updated       time.Time
+	running       bool
+	refs          []fileRef
+	remoteID      string
+	attempt       *receiveAttempt
+	requestedBy   string
+	copyRetryFrom string
+	copyAccepted  bool
+	copyCancel    bool
 }
 
 type remoteKey struct{ peer, id string }
@@ -63,13 +68,14 @@ type jobs struct {
 	tasks   sync.WaitGroup
 	items   map[string]*job
 	remote  map[remoteKey]*job
+	copies  map[remoteKey]copyRecord
 	closing bool
 }
 
 func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 	m := &jobs{
 		ctx: ctx, store: s, tree: fileTree{stateDir: s.dir}, binary: binary, work: work,
-		items: make(map[string]*job), remote: make(map[remoteKey]*job),
+		items: make(map[string]*job), remote: make(map[remoteKey]*job), copies: make(map[remoteKey]copyRecord),
 	}
 	go m.reap()
 	return m
@@ -86,7 +92,7 @@ func (m *jobs) newLocked(peerID, kind, name, state string) (*job, error) {
 	if _, paired := m.store.snapshot().Peers[peerID]; !paired {
 		return nil, errors.New("pair with this device first")
 	}
-	if m.binary == "" {
+	if m.binary == "" && kind != "copy" {
 		return nil, errors.New("bundled croc " + crocVersion + " is unavailable")
 	}
 	running := 0
@@ -116,8 +122,10 @@ func (m *jobs) views() []jobView {
 	result := make([]jobView, 0, len(m.items))
 	for _, j := range m.items {
 		view := j.jobView
-		view.Retry = (j.State == "failed" || j.State == "cancelled") &&
-			((j.Kind == "send" && j.plan != nil && !j.running && j.Message != errSourceChanged.Error()) || j.Kind == "fetch")
+		if j.Kind != "copy" {
+			view.Retry = (j.State == "failed" || j.State == "cancelled") &&
+				((j.Kind == "send" && j.requestedBy == "" && j.plan != nil && !j.running && j.Message != errSourceChanged.Error()) || j.Kind == "fetch")
+		}
 		result = append(result, view)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Created.After(result[j].Created) })
@@ -190,9 +198,15 @@ func (m *jobs) reap() {
 					dirs = append(dirs, j.dir)
 					continue
 				}
-				if j.State == "waiting" && (j.attempt == nil || j.attempt.finished()) &&
+				if j.Kind != "copy" && j.State == "waiting" && (j.attempt == nil || j.attempt.finished()) &&
 					now.Sub(j.updated) > jobLifetime {
 					m.finishLocked(j, errors.New("the other device did not start the transfer"), "")
+				}
+			}
+			for key, record := range m.copies {
+				if (record.job == nil && now.Sub(record.cancelled) > jobLifetime) ||
+					(record.job != nil && m.items[record.job.ID] == nil) {
+					delete(m.copies, key)
 				}
 			}
 			m.mu.Unlock()
@@ -207,7 +221,7 @@ func (m *jobs) cancelPeer(id string, fetchOnly bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, j := range m.items {
-		if j.Peer == id && !terminal(j.State) && (!fetchOnly || j.Kind == "serve") {
+		if !terminal(j.State) && (j.requestedBy == id || j.Peer == id && (!fetchOnly || j.Kind == "serve")) {
 			m.cancelLocked(j)
 		}
 	}
@@ -221,6 +235,13 @@ func (m *jobs) cancelLocal(id string) error {
 		return errors.New("transfer was not found")
 	}
 	if terminal(j.State) {
+		m.mu.Unlock()
+		return nil
+	}
+	if j.Kind == "copy" {
+		j.copyCancel = true
+		j.State = "cancelling"
+		j.Message = "Waiting for the source to confirm cancellation"
 		m.mu.Unlock()
 		return nil
 	}
@@ -248,9 +269,11 @@ func (m *jobs) retry(id string) (jobView, error) {
 		return jobView{}, errors.New("this transfer is unavailable for retry")
 	}
 	switch {
+	case old.Kind == "copy" && old.Retry:
+		return m.retryCopyLocked(old)
 	case old.Kind == "fetch":
 		return m.startFetchLocked(old.Peer, old.refs)
-	case old.Kind == "send" && old.plan != nil && !old.running && old.Message != errSourceChanged.Error():
+	case old.Kind == "send" && old.requestedBy == "" && old.plan != nil && !old.running && old.Message != errSourceChanged.Error():
 		j, err := m.newLocked(old.Peer, "send", old.Name, "connecting")
 		if err != nil {
 			return jobView{}, err

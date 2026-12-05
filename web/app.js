@@ -20,7 +20,7 @@ const routes = {direct: "Direct", relay: "Relay", offline: "Offline", nearby: "N
 const jobStates = {
   preparing: "Preparing files", waiting: "Waiting for device",
   connecting: "Connecting", transferring: "Transferring", complete: "Complete",
-  cancelled: "Cancelled", failed: "Failed",
+  finishing: "Finishing", cancelling: "Cancelling", cancelled: "Cancelled", failed: "Failed",
 };
 
 function node(name, className, content) {
@@ -244,6 +244,9 @@ function updateFetchButton() {
   fetchButton.hidden = !online(selectedPeer()) || !state.volume || !!state.browser?.error;
   fetchButton.disabled = !state.selected.size || !state.data?.croc;
   fetchButton.textContent = state.selected.size ? "Fetch " + state.selected.size : "Fetch";
+  const copyButton = byId("copy-files");
+  copyButton.hidden = fetchButton.hidden;
+  copyButton.disabled = !state.selected.size;
 }
 
 function renderBrowser() {
@@ -361,11 +364,13 @@ function renderTransfers() {
   const fragment = document.createDocumentFragment();
   for (const job of jobs) {
     const receiver = job.kind === "receive" || job.kind === "fetch";
-    const icon = node("span", "transfer-icon", receiver ? "↓" : "↑");
+    const icon = node("span", "transfer-icon", job.kind === "copy" ? "→" : receiver ? "↓" : "↑");
     icon.setAttribute("aria-hidden", "true");
     const label = node("div");
     const peer = state.data.devices.find((entry) => entry.id === job.peer)?.name || "Peer";
-    const details = [receiver ? "From " + peer : "To " + peer, jobStates[job.state] || job.state];
+    const destination = state.data.devices.find((entry) => entry.id === job.target)?.name || "Destination";
+    const direction = job.kind === "copy" ? peer + " → " + destination : receiver ? "From " + peer : "To " + peer;
+    const details = [direction, jobStates[job.state] || job.state];
     if (job.route) details.push(routes[job.route]);
     if (job.bytes > 0) details.push(byteText(job.bytes));
     label.append(node("strong", "", job.name), node("small", "", details.join(" · ")));
@@ -378,7 +383,7 @@ function renderTransfers() {
     }
     if (job.message) label.append(node("p", "field-message", job.message));
     const actions = node("div");
-    if (!terminal.has(job.state)) actions.append(jobButton(job, "Cancel", "cancel"));
+    if (!terminal.has(job.state) && job.state !== "cancelling") actions.append(jobButton(job, "Cancel", "cancel"));
     else if (job.destination) {
       const open = jobButton(job, "Open folder", "open");
       open.title = job.destination;
@@ -419,12 +424,74 @@ async function fetchSelection() {
   }
 }
 
+let pendingCopy;
+
+async function openCopy() {
+  const source = selectedPeer();
+  if (!online(source) || !state.selected.size) return;
+  const req = {
+    source: source.id,
+    refs: Array.from(state.selected.values()),
+    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+  };
+  pendingCopy = req;
+  const target = byId("copy-target");
+  const message = byId("copy-message");
+  byId("copy-selection").textContent = `${req.refs.length} selected from ${source.name}`;
+  target.replaceChildren(new Option("Choose a device", ""));
+  target.disabled = byId("copy-confirm").disabled = true;
+  message.textContent = "Checking which devices the source can reach…";
+  byId("copy-dialog").showModal();
+  try {
+    const targets = await api("peer/" + req.source + "/copy-targets");
+    if (pendingCopy !== req) return;
+    const reasons = {offline: "Source cannot reach this device", unpaired: "Pair with the source first"};
+    let available = false;
+    for (const peer of state.data.devices) {
+      if (!Object.hasOwn(targets, peer.id)) continue;
+      const status = targets[peer.id];
+      const option = new Option(peer.name + (reasons[status] ? " · " + reasons[status] : ""), peer.id);
+      option.disabled = status !== "ready";
+      available ||= !option.disabled;
+      target.add(option);
+    }
+    target.disabled = !available;
+    message.textContent = available ? "The files will appear in the destination’s receive folder."
+      : "The source cannot reach any eligible destination.";
+  } catch (error) {
+    if (pendingCopy === req) message.textContent = error.message;
+  }
+}
+
+async function confirmCopy() {
+  const req = pendingCopy;
+  const target = byId("copy-target");
+  const confirm = byId("copy-confirm");
+  if (!req || target.disabled || !target.value) return;
+  target.disabled = confirm.disabled = true;
+  try {
+    await post("peer/" + req.source + "/copy", {id: req.id, target: target.value, refs: req.refs});
+    if (pendingCopy !== req) return;
+    byId("copy-dialog").close();
+    if (state.peer === req.source) {
+      state.selected.clear();
+      renderBrowser();
+    }
+    await refreshState();
+  } catch (error) {
+    if (pendingCopy !== req) return;
+    byId("copy-message").textContent = error.message;
+    target.disabled = confirm.disabled = false;
+  }
+}
+
 async function openPair() {
   const dialog = byId("pair-dialog");
   state.reviewed = null;
   byId("my-invite").value = "";
   byId("peer-invite").value = "";
   byId("pair-preview").hidden = true;
+  byId("pair-permissions").hidden = true;
   byId("pair-error").textContent = "";
   byId("review-invite").textContent = "Review invite";
   dialog.showModal();
@@ -442,7 +509,9 @@ async function reviewInvite() {
   byId("pair-error").textContent = "";
   try {
     if (state.reviewed?.invite === invite) {
-      await post("pair", {invite, id: state.reviewed.id});
+      await post("pair", {
+        invite, id: state.reviewed.id, read: byId("pair-read").checked, update: byId("pair-update").checked,
+      });
       byId("pair-dialog").close();
       await refreshState();
       selectPeer(state.reviewed.id);
@@ -454,6 +523,9 @@ async function reviewInvite() {
     const preview = byId("pair-preview");
     preview.textContent = peer.name + " · " + peer.id.slice(0, 16).match(/.{4}/g).join(" ");
     preview.hidden = false;
+    byId("pair-read").checked = peer.read;
+    byId("pair-update").checked = peer.update;
+    byId("pair-permissions").hidden = peer.paired;
     control.textContent = "Approve device";
   } catch (error) {
     byId("pair-error").textContent = error.message;
@@ -651,6 +723,7 @@ byId("review-invite").addEventListener("click", reviewInvite);
 byId("peer-invite").addEventListener("input", () => {
   state.reviewed = null;
   byId("pair-preview").hidden = true;
+  byId("pair-permissions").hidden = true;
   byId("review-invite").textContent = "Review invite";
 });
 byId("copy-invite").addEventListener("click", async () => {
@@ -663,6 +736,9 @@ byId("copy-invite").addEventListener("click", async () => {
   }
 });
 byId("access-open").addEventListener("click", openAccess);
+byId("copy-files").addEventListener("click", openCopy);
+byId("copy-confirm").addEventListener("click", confirmCopy);
+byId("copy-target").addEventListener("change", (event) => { byId("copy-confirm").disabled = !event.target.value; });
 byId("access-save").addEventListener("click", () => saveAccess(false));
 byId("peer-update-open").addEventListener("click", openPeerUpdate);
 byId("peer-update-install").addEventListener("click", installPeerUpdate);

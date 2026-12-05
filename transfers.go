@@ -71,6 +71,8 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 		return struct {
 			Read bool `json:"read"`
 		}{p.Read}, nil
+	case "copy-targets", "copy-start", "copy-status", "copy-cancel":
+		return m.handleCopyRPC(s.peer, method, body)
 	case "relay-wake":
 		m.links.forceRelay(s.peer)
 		return nil, nil
@@ -230,6 +232,9 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 		return "", err
 	}
 	if j.Kind == "serve" && !m.store.snapshot().Peers[j.Peer].Read {
+		return "", errors.New("full read access was revoked")
+	}
+	if j.requestedBy != "" && !m.store.snapshot().Peers[j.requestedBy].Read {
 		return "", errors.New("full read access was revoked")
 	}
 	ctx, cancel := context.WithCancel(j.ctx)
@@ -581,7 +586,7 @@ func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {
 	if j == nil || j.Peer != peerID {
 		j = m.remote[remoteKey{peerID, id}]
 	}
-	if j == nil || terminal(j.State) {
+	if j == nil || j.Kind == "copy" || terminal(j.State) {
 		return
 	}
 	if fetchError {

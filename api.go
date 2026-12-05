@@ -86,6 +86,8 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("POST /api/peer/{id}/update", a.requestPeerUpdate)
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
+	mux.HandleFunc("GET /api/peer/{id}/copy-targets", a.copyTargets)
+	mux.HandleFunc("POST /api/peer/{id}/copy", a.copy)
 	mux.HandleFunc("POST /api/desktop/show", func(w http.ResponseWriter, r *http.Request) {
 		if a.desktop == nil {
 			http.NotFound(w, r)
@@ -241,6 +243,8 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Invite string `json:"invite"`
 		ID     string `json:"id,omitempty"`
+		Read   *bool  `json:"read,omitempty"`
+		Update *bool  `json:"update,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -251,7 +255,8 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/preview" {
-		reply(w, deviceView{ID: p.ID, Name: p.Name}, nil)
+		saved, paired := a.store.snapshot().Peers[p.ID]
+		reply(w, deviceView{ID: p.ID, Name: p.Name, Paired: paired, Read: !paired || saved.Read, Update: !paired || saved.Update}, nil)
 		return
 	}
 	if req.ID != p.ID {
@@ -264,6 +269,8 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 				return errors.New("the device exchange key has changed")
 			}
 			p.Read, p.Update = saved.Read, saved.Update
+		} else {
+			p.Read, p.Update = req.Read == nil || *req.Read, req.Update == nil || *req.Update
 		}
 		cfg.Peers[p.ID] = p
 		return nil

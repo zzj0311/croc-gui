@@ -46,6 +46,7 @@
           <div><h2 id="browse-title">Remote files</h2><nav id="breadcrumbs" class="breadcrumbs" aria-label="Current folder"></nav></div>
           <div class="panel-actions">
             <button type="button" class="button secondary" id="refresh" hidden>Refresh</button>
+            <button type="button" class="button secondary" id="copy-files" hidden disabled>Copy to…</button>
             <button type="button" class="button primary" id="fetch" hidden disabled>Fetch</button>
           </div>
         </header>
@@ -68,6 +69,10 @@
     <label for="peer-invite">Invite from the other device</label>
     <textarea id="peer-invite" rows="3" placeholder="crocgui1:…" spellcheck="false"></textarea>
     <div id="pair-preview" class="notice" hidden></div>
+    <div id="pair-permissions" hidden>
+      <label class="check access-check"><input id="pair-read" type="checkbox" checked><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files.</small></span></label>
+      <label class="check access-check"><input id="pair-update" type="checkbox" checked><span><strong>Allow remote updates</strong><small>Allow this device to update Croc GUI and restart it when idle.</small></span></label>
+    </div>
     <p id="pair-error" class="field-message" role="alert"></p>
     <div class="dialog-actions"><button type="button" class="button secondary close">Cancel</button><button type="button" class="button primary" id="review-invite">Review invite</button></div>
   </dialog>
@@ -75,11 +80,20 @@
   <dialog id="access-dialog">
     <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="access-peer"></p>
-    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse readable local volumes and fetch files without a prompt.</small></span></label>
+    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files without a prompt.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
     <p class="muted">Files sent by this paired device are saved automatically to your receive folder.</p>
     <p id="access-error" class="field-message" role="alert"></p>
     <div class="dialog-actions split"><button type="button" class="button danger" id="unpair">Unpair device</button><button type="button" class="button primary" id="access-save">Save access</button></div>
+  </dialog>
+
+  <dialog id="copy-dialog" aria-labelledby="copy-title">
+    <div class="dialog-head"><h2 id="copy-title">Copy to device</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="copy-selection"></p>
+    <label for="copy-target">Destination</label>
+    <select id="copy-target" disabled></select>
+    <p id="copy-message" class="field-message" role="status"></p>
+    <div class="dialog-actions"><button type="button" class="button secondary close">Cancel</button><button type="button" class="button primary" id="copy-confirm" disabled>Copy</button></div>
   </dialog>
 
   <dialog id="peer-update-dialog" aria-labelledby="peer-update-title">
