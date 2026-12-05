@@ -72,6 +72,12 @@ type fileTree struct {
 
 var excludedFile = errors.New("path is excluded")
 
+// Cloud placeholders represent ordinary files or directories even when Go
+// reports ModeIrregular for their Windows Cloud Files reparse tag.
+type cloudFileInfo struct{ os.FileInfo }
+
+func (info cloudFileInfo) Mode() os.FileMode { return info.FileInfo.Mode() &^ os.ModeIrregular }
+
 func localComponent(name string) bool {
 	if name == "" || name == "." || name == ".." || len(name) > 1024 ||
 		strings.ContainsAny(name, "/\x00") || !utf8.ValidString(name) {
@@ -123,6 +129,9 @@ func (tree fileTree) allowed(path string, info os.FileInfo) bool {
 		identity = filepath.Join(identity, "settings.json")
 	}
 	private, err := os.Stat(identity)
+	if cloud, ok := info.(cloudFileInfo); ok {
+		info = cloud.FileInfo
+	}
 	return err != nil || !os.SameFile(info, private)
 }
 
@@ -175,7 +184,7 @@ func (tree fileTree) openChild(parent *os.File, name, path string, parentInfo os
 		}
 		return nil, nil, errors.New("path is unavailable")
 	}
-	info, err := file.Stat()
+	info, err := readableFileStat(file)
 	if err != nil {
 		_ = file.Close()
 		return nil, nil, errors.New("path is unavailable")
@@ -213,7 +222,7 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 			}
 			name := item.Name()
 			if name <= req.After || !localComponent(name) || protectedName(name) ||
-				item.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				item.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			// Open metadata relative to the directory already checked above.

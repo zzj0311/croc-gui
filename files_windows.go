@@ -11,6 +11,59 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+var reopenWindowsFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
+
+const windowsReadSharing = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+
+func cloudReparseTag(tag uint32) bool {
+	// IO_REPARSE_TAG_CLOUD and its fifteen Cloud Files variants.
+	return tag&^0x0000f000 == 0x9000001a
+}
+
+func windowsCloudFile(handle windows.Handle) bool {
+	var info struct{ Attributes, Tag uint32 }
+	err := windows.GetFileInformationByHandleEx(handle, windows.FileAttributeTagInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	return err == nil && info.Attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && cloudReparseTag(info.Tag)
+}
+
+func readableFileStat(file *os.File) (os.FileInfo, error) {
+	info, err := file.Stat()
+	if err == nil && info.Mode()&os.ModeIrregular != 0 && windowsCloudFile(windows.Handle(file.Fd())) {
+		return cloudFileInfo{info}, nil
+	}
+	return info, err
+}
+
+func openSourceData(file *os.File, info os.FileInfo) (*os.File, error) {
+	if _, cloud := info.(cloudFileInfo); cloud {
+		return reopenCloudFile(file, false)
+	}
+	return file, nil
+}
+
+// Reopen the inspected object by handle so Windows can process its placeholder.
+// The original handle stays open while both file identities are checked.
+func reopenCloudFile(file *os.File, directory bool) (*os.File, error) {
+	defer file.Close()
+	flags := uintptr(0)
+	if directory {
+		flags = windows.FILE_FLAG_BACKUP_SEMANTICS
+	}
+	handle, _, err := reopenWindowsFile.Call(file.Fd(), windows.GENERIC_READ, windowsReadSharing, flags)
+	if handle == 0 || windows.Handle(handle) == windows.InvalidHandle {
+		return nil, fmt.Errorf("open Windows cloud file: %w", err)
+	}
+	reopened := os.NewFile(handle, file.Name())
+	originalID, originalErr := sourceFileIdentity(file, nil)
+	reopenedID, reopenedErr := sourceFileIdentity(reopened, nil)
+	if originalErr != nil || reopenedErr != nil || originalID != reopenedID {
+		_ = reopened.Close()
+		return nil, errSourceChanged
+	}
+	return reopened, nil
+}
+
 func sourceFileIdentity(file *os.File, _ os.FileInfo) (sourceIdentity, error) {
 	var info windows.ByHandleFileInformation
 	err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info)
@@ -71,7 +124,7 @@ func openChild(parent *os.File, name string) (*os.File, error) {
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
 	if err := windows.NtCreateFile(&handle, windows.FILE_GENERIC_READ, &attrs, &status,
-		nil, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, 0, windowsReadSharing,
 		windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0); err != nil {
 		if errors.Is(err, windows.STATUS_REPARSE_POINT_ENCOUNTERED) {
 			return nil, excludedFile
@@ -80,9 +133,12 @@ func openChild(parent *os.File, name string) (*os.File, error) {
 	}
 	var info windows.ByHandleFileInformation
 	fileType, err := windows.GetFileType(handle)
-	if err != nil || fileType != windows.FILE_TYPE_DISK ||
-		windows.GetFileInformationByHandle(handle, &info) != nil ||
-		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if err != nil || fileType != windows.FILE_TYPE_DISK || windows.GetFileInformationByHandle(handle, &info) != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, excludedFile
+	}
+	cloud := info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	if cloud && !windowsCloudFile(handle) {
 		_ = windows.CloseHandle(handle)
 		return nil, excludedFile
 	}
@@ -91,7 +147,11 @@ func openChild(parent *os.File, name string) (*os.File, error) {
 		_ = windows.CloseHandle(handle)
 		return nil, excludedFile
 	}
-	return os.NewFile(uintptr(handle), filepath.Join(parent.Name(), name)), nil
+	file := os.NewFile(uintptr(handle), filepath.Join(parent.Name(), name))
+	if cloud && info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return reopenCloudFile(file, true)
+	}
+	return file, nil
 }
 
 func sameWindowsName(handle windows.Handle, name string) bool {

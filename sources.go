@@ -118,7 +118,7 @@ func (tree fileTree) planEntry(ctx context.Context, plan *sourcePlan, ref fileRe
 		entries, readErr := file.ReadDir(256)
 		for _, item := range entries {
 			name := item.Name()
-			if !localComponent(name) || protectedName(name) || item.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if !localComponent(name) || protectedName(name) || item.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			childPath := filepath.Join(source, name)
@@ -169,5 +169,5 @@ func (tree fileTree) reopenSource(ctx context.Context, expected sourceFile) (*os
 		_ = file.Close()
 		return nil, errSourceChanged
 	}
-	return file, nil
+	return openSourceData(file, info)
 }

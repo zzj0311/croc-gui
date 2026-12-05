@@ -16,6 +16,10 @@ func sourceFileIdentity(_ *os.File, info os.FileInfo) (sourceIdentity, error) {
 	return sourceIdentity{Volume: uint64(stat.Dev), File: uint64(stat.Ino)}, nil
 }
 
+func readableFileStat(file *os.File) (os.FileInfo, error) { return file.Stat() }
+
+func openSourceData(file *os.File, _ os.FileInfo) (*os.File, error) { return file, nil }
+
 func makePrivateDir(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
