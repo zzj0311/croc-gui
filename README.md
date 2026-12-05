@@ -8,7 +8,7 @@ Croc GUI sends and fetches files on Windows, Linux, and macOS. It opens a deskto
 2. Open **Pair device** on both computers. Exchange the invites through a channel you trust, review the other device’s name and fingerprint, then approve it on each computer. Nearby devices appear on the same LAN. The invite exchange also works remotely.
 3. To use the existing relay across networks, enter the same relay address and password on both devices in **Settings**. Select **Test relay** to check the control port, data ports, and a small file transfer. Croc GUI automatically prefers LAN when both devices are reachable directly.
 
-Drop files or folders onto a paired device in the dashboard, or use the native file and folder pickers. For a smaller window, open **Quick Drop** from the tray. Select an online peer and drop files in either order. The transfer starts as soon as both are set.
+Drop files or folders onto a paired device in the dashboard, or use the native file and folder pickers. Click the tray icon to open **Quick Drop**, a borderless popup that stays open while you switch to your file manager. Select an online peer and drop files in either order. The transfer starts as soon as both are set. Click the tray icon again, use the close button, or press Escape to dismiss the popup.
 
 For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
 

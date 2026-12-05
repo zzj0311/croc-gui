@@ -110,6 +110,10 @@ func (a *api) makeHandler(native bool) http.Handler {
 		mux.HandleFunc("GET /api/desktop/quick", func(w http.ResponseWriter, _ *http.Request) {
 			reply(w, a.desktop.quick.snapshot(), nil)
 		})
+		mux.HandleFunc("POST /api/desktop/quick/hide", func(w http.ResponseWriter, _ *http.Request) {
+			a.desktop.hideQuick()
+			reply(w, nil, nil)
+		})
 		mux.HandleFunc("POST /api/desktop/quick", func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				Peer string `json:"peer"`

@@ -15,6 +15,7 @@ async function request(path, data) {
   }
   const response = await fetch("/api/" + path, options);
   if (!response.ok) throw new Error("Quick Drop is unavailable.");
+  if (response.status === 204) return;
   return response.json();
 }
 
@@ -41,6 +42,14 @@ async function refreshQuick() {
     message.textContent = error.message;
   }
 }
+window.refreshQuickDrop = refreshQuick;
+document.getElementById("quick-close").addEventListener("click", async () => {
+  try {
+    await request("desktop/quick/hide", {});
+  } catch (error) {
+    message.textContent = error.message;
+  }
+});
 peer.addEventListener("change", async () => {
   try {
     await request("desktop/quick", {peer: peer.value});
