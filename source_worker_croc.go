@@ -43,6 +43,7 @@ func runSourceWorker(ctx context.Context) int {
 		IsSender: true, SharedSecret: secret, Curve: "p256", HashAlgorithm: "highway",
 		NoPrompt: true, IgnoreStdin: true, DisableClipboard: true, NoUpdateCheck: true,
 		NoCompress: true, RelayPassword: password, OpenSource: open,
+		SkipLocalDiscovery: true,
 	}
 	if req.Route == directRoute {
 		ops.OnlyLocal = true

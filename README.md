@@ -20,6 +20,8 @@ To copy between two peers, pair your dashboard with both devices and pair the tw
 
 LAN discovery uses mDNS on the local segment. Direct connections require inbound TCP access to the companion and to the bundled croc sender on that network. If those connections are blocked and both devices can reach the configured relay, Croc GUI uses the relay instead. Use the private-network firewall rules for the two executables on Windows.
 
+Discovery prefers LAN interfaces, including the local WSL virtual switch. ZeroTier, Clash TUN, and other recognized tunnels are used for multicast discovery only when no regular multicast interface is available. A direct LAN connection takes priority over a tunnel connection to the same peer.
+
 ## Update
 
 Open **Settings → Updates → Check for updates**. Croc GUI selects the GitHub release archive for your OS and architecture, verifies GitHub’s SHA-256 digest, and installs it when you choose **Install and restart**. Finish active transfers first. The installation directory must be writable by your account.

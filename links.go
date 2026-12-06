@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ type afterRPCReply struct {
 type session struct {
 	peer      string
 	route     route
+	tunnel    bool
 	preferred bool
 	conn      net.Conn
 	writeMu   sync.Mutex
@@ -215,24 +217,41 @@ func (l *links) run() {
 
 func (l *links) discover() {
 	port := l.listener.Addr().(*net.TCPAddr).Port
-	for l.ctx.Err() == nil {
-		name := l.store.snapshot().Name
-		id := l.store.id
-		server, _ := zeroconf.Register("Croc GUI "+id[:12], serviceType, "local.", port,
-			[]string{"id=" + id, "name=" + name}, nil)
-		for l.ctx.Err() == nil && name == l.store.snapshot().Name {
-			l.browse()
-		}
+	id := l.store.id
+	var server *zeroconf.Server
+	var name string
+	var registeredAddresses []string
+	defer func() {
 		if server != nil {
 			server.Shutdown()
 		}
+	}()
+	for l.ctx.Err() == nil {
+		currentName := l.store.snapshot().Name
+		interfaces, addresses := multicastInterfaces(lanInterfaces())
+		if server == nil || name != currentName || !slices.Equal(registeredAddresses, addresses) {
+			if server != nil {
+				server.Shutdown()
+				server = nil
+			}
+			name, registeredAddresses = currentName, addresses
+			if len(interfaces) > 0 {
+				server, _ = zeroconf.Register("Croc GUI "+id[:12], serviceType, "local.", port,
+					[]string{"id=" + id, "name=" + name}, interfaces)
+			}
+		}
+		l.browse(interfaces)
 	}
 }
 
-func (l *links) browse() {
+func (l *links) browse(interfaces []net.Interface) {
 	ctx, cancel := context.WithTimeout(l.ctx, 20*time.Second)
 	defer cancel()
-	resolver, err := zeroconf.NewResolver(nil)
+	if len(interfaces) == 0 {
+		<-ctx.Done()
+		return
+	}
+	resolver, err := zeroconf.NewResolver(zeroconf.SelectIfaces(interfaces))
 	if err != nil {
 		<-ctx.Done()
 		return
@@ -356,6 +375,9 @@ func (l *links) secure(ctx context.Context, raw net.Conn, expected string, via r
 		peer: id, route: via, conn: conn, preferred: client == (l.store.id < id),
 		pending: make(map[string]chan packet), done: make(chan struct{}),
 	}
+	if via == directRoute {
+		s.tunnel = isTunnelEndpoint(lanInterfaces(), raw.LocalAddr())
+	}
 	if !l.register(s, ctx) {
 		s.close()
 		return errors.New("another peer connection is active")
@@ -377,7 +399,11 @@ func (l *links) register(s *session, ctx context.Context) bool {
 		l.sessions[s.peer] = routes
 	}
 	if current := routes[s.route]; current != nil && current.alive() {
-		if current.preferred || !s.preferred {
+		if current.tunnel != s.tunnel {
+			if s.tunnel {
+				return false
+			}
+		} else if current.preferred || !s.preferred {
 			return false
 		}
 		current.close()
@@ -518,7 +544,8 @@ func (l *links) maintain() {
 	for l.ctx.Err() == nil {
 		cfg := l.store.snapshot()
 		for _, d := range l.discoveries() {
-			if _, ok := cfg.Peers[d.ID]; ok && l.current(d.ID, directRoute) == nil {
+			current := l.current(d.ID, directRoute)
+			if _, ok := cfg.Peers[d.ID]; ok && (current == nil || current.tunnel) {
 				go l.dialLAN(d)
 			}
 		}
@@ -532,12 +559,24 @@ func (l *links) maintain() {
 }
 
 func (l *links) dialLAN(d discovery) {
+	interfaces := lanInterfaces()
+	type candidate struct {
+		address  string
+		priority int
+	}
+	candidates := make([]candidate, 0, len(d.Addresses))
 	for _, address := range d.Addresses {
-		if l.ctx.Err() != nil || l.current(d.ID, directRoute) != nil {
+		host, _, _ := net.SplitHostPort(address)
+		candidates = append(candidates, candidate{address, lanAddressPriority(interfaces, net.ParseIP(host))})
+	}
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return a.priority - b.priority })
+	for _, candidate := range candidates {
+		current := l.current(d.ID, directRoute)
+		if l.ctx.Err() != nil || current != nil && (!current.tunnel || candidate.priority != onLinkAddress) {
 			return
 		}
 		dialer := net.Dialer{Timeout: 750 * time.Millisecond}
-		conn, err := dialer.DialContext(l.ctx, "tcp", address)
+		conn, err := dialer.DialContext(l.ctx, "tcp", candidate.address)
 		if err == nil && l.secure(l.ctx, conn, d.ID, directRoute, true) == nil {
 			return
 		}
