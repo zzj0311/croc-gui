@@ -19,7 +19,7 @@ func Write(module, dir string) (string, error) {
 	changes := map[string][]edit{
 		"croc.go": {
 			{"type Options struct {", "type Options struct {\n\tOpenSource func(int) (*os.File, error) `json:\"-\"`\n\tSkipLocalDiscovery bool `json:\"-\"`"},
-			{"\t\t// broadcast on ipv4\n\t\tgo c.broadcastOnLocalNetwork(false)\n\t\t// broadcast on ipv6\n\t\tgo c.broadcastOnLocalNetwork(true)", `		if !c.Options.SkipLocalDiscovery {
+			{"\t\t// broadcast on ipv4\n\t\tgo c.broadcastOnLocalNetwork(false)\n\t\t// broadcast on ipv6\n\t\tgo c.broadcastOnLocalNetwork(true)", `		if !c.Options.SkipLocalDiscovery && os.Getenv("CROC_GUI_SKIP_DISCOVERY") != "1" {
 			go c.broadcastOnLocalNetwork(false)
 			go c.broadcastOnLocalNetwork(true)
 		}`},

@@ -40,6 +40,7 @@ type updateView struct {
 	Installed string `json:"installed"`
 	Latest    string `json:"latest"`
 	Available bool   `json:"available"`
+	Cached    bool   `json:"cached,omitempty"`
 }
 
 func stableVersion(s string) ([3]uint64, bool) {
@@ -112,35 +113,50 @@ func releaseRequest(ctx context.Context, url, accept, token string) (*http.Respo
 
 func latestUpdate(ctx context.Context, token string) (updateView, releaseAsset, error) {
 	view := updateView{Installed: releaseinfo.Version}
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	response, err := releaseRequest(checkCtx, githubReleaseAPI+"latest", "application/vnd.github+json", token)
+	release, err := latestRelease(ctx, token)
 	if err != nil {
-		return view, releaseAsset{}, errors.New("could not reach GitHub Releases")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return view, releaseAsset{}, releaseCheckError(response, token, time.Now())
-	}
-	var release githubRelease
-	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&release); err != nil {
-		return view, releaseAsset{}, errors.New("invalid response from GitHub Releases")
-	}
-	if _, ok := stableVersion(release.Tag); !ok || release.Draft || release.Prerelease {
-		return view, releaseAsset{}, errors.New("GitHub did not return a stable Croc GUI release")
+		return view, releaseAsset{}, err
 	}
 	view.Latest = release.Tag
 	if !newerRelease(view.Installed, view.Latest) {
 		return view, releaseAsset{}, nil
 	}
-	for _, asset := range release.Assets {
-		if asset.Name == packageLabel()+".zip" && asset.ID > 0 && asset.State == "uploaded" &&
-			asset.Size > 0 && asset.Size <= maxUpdateArchive && assetSHA(asset) != "" {
-			view.Available = true
-			return view, asset, nil
-		}
+	if asset, ok := findReleaseAsset(release, packageLabel()+".zip", maxUpdateArchive); ok {
+		view.Available = true
+		return view, asset, nil
 	}
 	return view, releaseAsset{}, errors.New("the new release has no verified package for this computer")
+}
+
+func latestRelease(ctx context.Context, token string) (githubRelease, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	response, err := releaseRequest(checkCtx, githubReleaseAPI+"latest", "application/vnd.github+json", token)
+	if err != nil {
+		return githubRelease{}, errors.New("could not reach GitHub Releases")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return githubRelease{}, releaseCheckError(response, token, time.Now())
+	}
+	var release githubRelease
+	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&release); err != nil {
+		return githubRelease{}, errors.New("invalid response from GitHub Releases")
+	}
+	if _, ok := stableVersion(release.Tag); !ok || release.Draft || release.Prerelease {
+		return githubRelease{}, errors.New("GitHub did not return a stable Croc GUI release")
+	}
+	return release, nil
+}
+
+func findReleaseAsset(release githubRelease, name string, limit int64) (releaseAsset, bool) {
+	for _, asset := range release.Assets {
+		if asset.Name == name && asset.ID > 0 && asset.State == "uploaded" &&
+			asset.Size > 0 && asset.Size <= limit && assetSHA(asset) != "" {
+			return asset, true
+		}
+	}
+	return releaseAsset{}, false
 }
 
 func releaseCheckError(response *http.Response, token string, now time.Time) error {

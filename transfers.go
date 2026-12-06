@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"crocgui/internal/releaseinfo"
 )
 
 const directUnavailable = "direct croc ports are unreachable"
@@ -22,14 +24,15 @@ type fetchRequest struct {
 }
 
 type offer struct {
-	ID       string `json:"id"`
-	Attempt  string `json:"attempt"`
-	Fetch    string `json:"fetch,omitempty"`
-	Name     string `json:"name"`
-	Code     string `json:"code"`
-	Password string `json:"password,omitempty"`
-	Port     int    `json:"port,omitempty"`
-	Bytes    int64  `json:"bytes"`
+	ID       string        `json:"id"`
+	Attempt  string        `json:"attempt"`
+	Fetch    string        `json:"fetch,omitempty"`
+	Name     string        `json:"name"`
+	Code     string        `json:"code"`
+	Password string        `json:"password,omitempty"`
+	Port     int           `json:"port,omitempty"`
+	Bytes    int64         `json:"bytes"`
+	Update   *signedUpdate `json:"update,omitempty"`
 }
 
 type jobRequest struct {
@@ -157,6 +160,9 @@ func (m *jobs) startSenderLocked(j *job) {
 		defer func() {
 			m.mu.Lock()
 			j.running = false
+			if j.sendDone != nil {
+				close(j.sendDone)
+			}
 			m.mu.Unlock()
 		}()
 		m.sendJob(j)
@@ -165,7 +171,7 @@ func (m *jobs) startSenderLocked(j *job) {
 
 func (m *jobs) sendJob(j *job) {
 	defer os.RemoveAll(j.dir)
-	if j.plan == nil {
+	if j.plan == nil && j.updatePackage == nil {
 		plan, err := m.tree.plan(j.ctx, j.refs)
 		if err != nil {
 			m.finish(j, err, "")
@@ -240,6 +246,9 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 	ctx, cancel := context.WithCancel(j.ctx)
 	defer cancel()
 	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes}
+	if j.updatePackage != nil {
+		req.Update = &j.updatePackage.proof
+	}
 	if j.Kind == "serve" {
 		req.Fetch = j.remoteID
 	}
@@ -258,10 +267,18 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 	}
 	m.connectTransfer(j, s.route)
 	work := filepath.Join(j.dir, req.Attempt)
-	p, err := m.startSourceWorker(ctx, j, crocSpec{
-		Work: work, Code: req.Code, Route: s.route, Relay: cfg,
+	spec := crocSpec{
+		Binary: m.binary, Work: work, Code: req.Code, Route: s.route, Relay: cfg,
 		Port: base, Progress: func(p crocProgress) { m.transferProgress(j, s.route, p) },
-	})
+	}
+	var p *crocProcess
+	var err error
+	if j.updatePackage != nil {
+		spec.Source = j.updatePackage.source
+		p, err = startCroc(ctx, spec)
+	} else {
+		p, err = m.startSourceWorker(ctx, j, spec)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -338,6 +355,22 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 		(req.Fetch != "" && !validHex(req.Fetch, 32)) {
 		return errors.New("invalid file offer")
 	}
+	var pkg *peerUpdatePackage
+	if req.Update != nil {
+		if !m.store.snapshot().Peers[s.peer].Update {
+			return errRemoteUpdateDenied
+		}
+		manifest, err := verifyUpdateManifest(*req.Update)
+		if err != nil {
+			return err
+		}
+		archive, err := manifest.archive(packageLabel())
+		if err != nil || archive.Size != req.Bytes || req.Fetch != "" ||
+			!newerRelease(releaseinfo.Version, manifest.Version) {
+			return errors.New("the offer is not a newer verified update for this device")
+		}
+		pkg = &peerUpdatePackage{version: manifest.Version, archive: archive}
+	}
 	cfg := m.store.snapshot().Relay
 	var endpoint string
 	if s.route == directRoute {
@@ -358,12 +391,21 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, paired := m.store.snapshot().Peers[s.peer]; !paired || m.closing {
+	peer, paired := m.store.snapshot().Peers[s.peer]
+	if !paired || m.closing {
 		return errors.New("device is no longer paired")
+	}
+	if pkg != nil && !peer.Update {
+		return errRemoteUpdateDenied
 	}
 	key := remoteKey{s.peer, req.ID}
 	j := m.remote[key]
 	if j == nil {
+		if pkg != nil {
+			if err := m.updateReadyLocked(); err != nil {
+				return err
+			}
+		}
 		if req.Fetch != "" {
 			j = m.items[req.Fetch]
 			if j == nil || j.Peer != s.peer || j.Kind != "fetch" || terminal(j.State) ||
@@ -378,7 +420,12 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 			}
 		}
 		j.remoteID = req.ID
+		j.updatePackage = pkg
 		m.remote[key] = j
+	}
+	if (j.updatePackage == nil) != (pkg == nil) || pkg != nil &&
+		(j.updatePackage.version != pkg.version || j.updatePackage.archive != pkg.archive) {
+		return errors.New("transfer ID is already in use by a different package")
 	}
 	if (j.Kind != "receive" && j.Kind != "fetch") || j.ctx.Err() != nil {
 		return errors.New("transfer is no longer pending")
@@ -396,6 +443,9 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
 	j.Transferred, j.Resumed = nil, 0
 	destination := m.store.snapshot().ReceiveDir
+	if pkg != nil {
+		destination = j.dir
+	}
 	m.workerLocked(func() { m.runReceive(j, a, s.route, cfg, endpoint, req, destination) })
 	return nil
 }
@@ -502,10 +552,18 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	if err := validatePayload(payload, req.Bytes); err != nil {
 		return "", err
 	}
+	if j.updatePackage != nil {
+		if err := j.updatePackage.archive.verifyFile(filepath.Join(payload, packageLabel()+".zip")); err != nil {
+			return "", err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if a.ctx.Err() != nil || j.ctx.Err() != nil || m.store.snapshot().Peers[j.Peer].ID == "" {
 		return "", context.Canceled
+	}
+	if j.updatePackage != nil && !m.store.snapshot().Peers[j.Peer].Update {
+		return "", errRemoteUpdateDenied
 	}
 	name := time.Now().Format("2006-01-02 150405") + " - " + j.ID[:8]
 	published := filepath.Join(destination, name)

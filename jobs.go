@@ -52,6 +52,8 @@ type job struct {
 	copyRetryFrom string
 	copyAccepted  bool
 	copyCancel    bool
+	updatePackage *peerUpdatePackage
+	sendDone      chan struct{}
 }
 
 type remoteKey struct{ peer, id string }
@@ -124,6 +126,9 @@ func (m *jobs) views() []jobView {
 	result := make([]jobView, 0, len(m.items))
 	for _, j := range m.items {
 		view := j.jobView
+		if j.updatePackage != nil {
+			view.Destination = ""
+		}
 		if j.Kind != "copy" {
 			view.Retry = (j.State == "failed" || j.State == "cancelled") &&
 				((j.Kind == "send" && j.requestedBy == "" && j.plan != nil && !j.running && j.Message != errSourceChanged.Error()) || j.Kind == "fetch")
@@ -240,6 +245,16 @@ func (m *jobs) cancelPeer(id string, fetchOnly bool) {
 	defer m.mu.Unlock()
 	for _, j := range m.items {
 		if !terminal(j.State) && (j.requestedBy == id || j.Peer == id && (!fetchOnly || j.Kind == "serve")) {
+			m.cancelLocked(j)
+		}
+	}
+}
+
+func (m *jobs) cancelIncomingUpdates(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.items {
+		if j.Peer == id && j.Kind == "receive" && j.updatePackage != nil && !terminal(j.State) {
 			m.cancelLocked(j)
 		}
 	}

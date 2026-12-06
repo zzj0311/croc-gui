@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"crocgui/internal/releaseinfo"
@@ -22,15 +23,16 @@ import (
 var webFiles embed.FS
 
 type api struct {
-	quit      context.CancelFunc
-	store     *store
-	links     *links
-	jobs      *jobs
-	host      string
-	token     string
-	relayTest chan struct{}
-	desktop   *desktopControls
-	update    chan struct{}
+	quit        context.CancelFunc
+	store       *store
+	links       *links
+	jobs        *jobs
+	host        string
+	token       string
+	relayTest   chan struct{}
+	desktop     *desktopControls
+	update      chan struct{}
+	peerUpdates sync.Mutex
 }
 
 type deviceView struct {
@@ -310,6 +312,9 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			a.jobs.cancelPeer(id, false)
 		} else if !req.Read {
 			a.jobs.cancelPeer(id, true)
+		}
+		if req.Update != nil && !*req.Update {
+			a.jobs.cancelIncomingUpdates(id)
 		}
 	}
 	reply(w, nil, err)

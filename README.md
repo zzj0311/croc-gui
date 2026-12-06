@@ -28,7 +28,9 @@ Open **Settings → Updates → Check for updates**. Croc GUI selects the GitHub
 
 Updates use the public [Croc GUI releases](https://github.com/zzj0311/croc-gui/releases) and work with the **GitHub release token** field empty. If you previously saved a token, select **Clear saved token** and save your settings.
 
-To allow a paired computer to trigger an update, select it on the receiving device and enable **Manage access → Allow remote updates**. On the controlling computer, select the receiving device, then choose **Update device → Install latest and restart**. The receiving device downloads and verifies its own release from GitHub. Wait for transfers to finish, and install a version with remote update support on both devices before using this feature.
+To allow a paired computer to trigger an update, select it on the receiving device and enable **Manage access → Allow remote updates**. On the controlling computer, select the receiving device, then choose **Update device → Install latest and restart**. Starting with v0.2.7 on both devices, the controller downloads and caches the package for the receiver's OS and architecture, and sends it over croc. The receiver verifies the GitHub Actions attestation and archive checksum offline. Save any GitHub token on the controller. Older peers use their existing GitHub updater to get to v0.2.7.
+
+The cache keeps the latest downloaded package per platform. When GitHub is unreachable or rate-limited, the controller can still deliver a verified cached version that is newer than the receiving device. Finish active transfers on the peer before installing.
 
 ## Build
 

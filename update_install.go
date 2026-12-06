@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -119,7 +118,7 @@ func writeNewUpdateFile(target string, from io.Reader, mode os.FileMode, size in
 	return nil
 }
 
-func stageUpdate(ctx context.Context, m *jobs, asset releaseAsset, token string) (installUpdate, string, error) {
+func stageUpdate(m *jobs, prepareArchive func(string) error) (installUpdate, string, error) {
 	app, err := os.Executable()
 	if err != nil {
 		return installUpdate{}, "", err
@@ -152,7 +151,7 @@ func stageUpdate(ctx context.Context, m *jobs, asset releaseAsset, token string)
 	}()
 	spec.Staging = staging
 	archive := filepath.Join(private, "release.zip")
-	if err := downloadUpdate(ctx, asset, token, archive); err != nil {
+	if err := prepareArchive(archive); err != nil {
 		return installUpdate{}, "", err
 	}
 	if err := unpackUpdate(archive, staging); err != nil {

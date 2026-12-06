@@ -140,6 +140,7 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 		// A supported alternate hash keeps the normal per-file receive path.
 		args = append(args, "send", "--hash", "highway")
 		if spec.Route == directRoute {
+			env = append(env, "CROC_GUI_SKIP_DISCOVERY=1")
 			args = append(args, "--port", strconv.Itoa(spec.Port), "--transfers", "1")
 		} else {
 			args = append(args, "--no-local", "--transport", "relay")

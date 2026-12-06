@@ -579,9 +579,12 @@ async function openPeerUpdate() {
   try {
     const info = await api(request.path);
     if (peerUpdate !== request) return;
+    request.peerDelivery = Boolean(info.platform);
     byId("peer-update-version").textContent = request.name + " · " + info.installed;
-    message.textContent = info.allowed ? "The device will check GitHub and restart if an update is available."
-      : "On the receiving device, select this computer and turn on Allow remote updates under Manage access.";
+    message.textContent = !info.allowed
+      ? "On the receiving device, select this computer and turn on Allow remote updates under Manage access."
+      : request.peerDelivery ? "This computer will send the verified release and the device will restart."
+      : "The device will check GitHub and restart if an update is available.";
     install.hidden = !info.allowed;
   } catch (error) {
     if (peerUpdate === request) message.textContent = error.message;
@@ -594,7 +597,8 @@ async function installPeerUpdate(event) {
   const dialog = byId("peer-update-dialog");
   const message = byId("peer-update-message");
   install.disabled = true;
-  message.textContent = "Waiting for the device to check and download the release…";
+  message.textContent = request.peerDelivery ? "Preparing and sending the verified release…"
+    : "Waiting for the device to check and download the release…";
   try {
     const result = await post(request.path);
     if (peerUpdate !== request) return;
@@ -603,7 +607,7 @@ async function installPeerUpdate(event) {
       message.textContent = "The device is up to date on " + result.installed + ".";
       return;
     }
-    message.textContent = "Restarting into " + result.latest + "…";
+    message.textContent = (result.cached ? "Cached update sent. " : "") + "Restarting into " + result.latest + "…";
     const deadline = Date.now() + 60000;
     while (peerUpdate === request && dialog.open && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2500));
