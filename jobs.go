@@ -28,6 +28,8 @@ type jobView struct {
 	Route       route     `json:"route,omitempty"`
 	Percent     int       `json:"percent"`
 	Bytes       int64     `json:"bytes"`
+	Transferred *int64    `json:"transferred,omitempty"`
+	Resumed     int64     `json:"resumed,omitempty"`
 	Created     time.Time `json:"created"`
 	Message     string    `json:"message,omitempty"`
 	Destination string    `json:"destination,omitempty"`
@@ -132,13 +134,28 @@ func (m *jobs) views() []jobView {
 	return result
 }
 
-func (m *jobs) describe(j *job, state string, via route, progress int) {
+func (m *jobs) connectTransfer(j *job, via route) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !terminal(j.State) && j.ctx.Err() == nil {
-		j.State, j.Route, j.Percent = state, via, progress
+		j.State, j.Route, j.Percent = "connecting", via, -1
+		j.Transferred, j.Resumed = nil, 0
 		j.updated = time.Now()
 	}
+}
+
+func (m *jobs) transferProgress(j *job, via route, progress crocProgress) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if terminal(j.State) || j.ctx.Err() != nil || progress.transferred > j.Bytes {
+		return
+	}
+	j.State, j.Route = "transferring", via
+	j.Transferred, j.Resumed = &progress.transferred, progress.resumed
+	if j.Bytes > 0 {
+		j.Percent = min(int(100*float64(progress.transferred)/float64(j.Bytes)), 99)
+	}
+	j.updated = time.Now()
 }
 
 func (m *jobs) finishLocked(j *job, err error, destination string) {
@@ -151,6 +168,7 @@ func (m *jobs) finishLocked(j *job, err error, destination string) {
 		j.State, j.Message = "failed", err.Error()
 	} else {
 		j.State, j.Percent, j.Destination = "complete", 100, destination
+		j.Transferred = new(j.Bytes)
 	}
 	j.finished = time.Now()
 	j.cancel()

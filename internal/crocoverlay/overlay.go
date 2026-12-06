@@ -1,6 +1,7 @@
 package crocoverlay
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,12 +11,31 @@ import (
 
 type edit struct{ old, next string }
 
-// Write produces an overlay for the pinned v11.6.8 sender. The original
-// module stays intact so the bundled stock CLI can still be built separately.
+//go:embed progress.go.txt
+var progressSource string
+
+// Write produces an overlay for the pinned croc v11.6.8 module.
 func Write(module, dir string) (string, error) {
 	changes := map[string][]edit{
 		"croc.go": {
 			{"type Options struct {", "type Options struct {\n\tOpenSource func(int) (*os.File, error) `json:\"-\"`"},
+			{"type Client struct {", "type Client struct {\n\tguiProgress *guiTransferProgress"},
+			{"\tc = new(Client)", `	c = new(Client)
+	if os.Getenv("CROC_GUI_PROGRESS") == "1" {
+		c.guiProgress = new(guiTransferProgress)
+	}`},
+			{"\tc.Options.RoomName = c.nextReconnectRoom", `	if c.guiProgress != nil {
+		c.guiProgress.reconnect = true
+	}
+	c.Options.RoomName = c.nextReconnectRoom`},
+			{"\tif byteToDo > 0 {", `	if c.guiProgress != nil {
+		c.guiProgress.begin(c.FilesToTransfer, c.FilesToTransferCurrentNum, byteToDo)
+	}
+	if byteToDo > 0 {`},
+			{"\t\tc.TotalSent += int64(len(data[8:]))", `		if p := c.guiProgress; p != nil {
+			p.advance(nil, int64(len(data[8:])))
+		}
+		c.TotalSent += int64(len(data[8:]))`},
 			{"\tcase message.TypeFinished:\n\t\terr = message.Send", `	case message.TypeFinished:
 		if c.Options.IsSender && c.Options.OpenSource != nil {
 			for index := range c.FilesToTransfer {
@@ -31,6 +51,18 @@ func Write(module, dir string) (string, error) {
 		} else {
 			c.fread, err = os.Open(pathToFile)
 		}`},
+		},
+		"chunk_queue.go": {
+			{"\tc.startSenderUnit(attempt, file, c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,\n\t\tc.currentFileUsesCompression(), c.CurrentFileChunkRanges, nil)", `	var progress func(int64, int)
+	if p := c.guiProgress; p != nil {
+		unit := p.unit
+		progress = func(_ int64, n int) {
+			p.advance(unit, int64(n))
+			c.addProgress(int64(n))
+		}
+	}
+	c.startSenderUnit(attempt, file, c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
+		c.currentFileUsesCompression(), c.CurrentFileChunkRanges, progress)`},
 		},
 		"file_preparation.go": {
 			{"\t\"github.com/schollz/croc/v11/src/message\"", "\t\"github.com/schollz/croc/v11/src/message\"\n\t\"github.com/schollz/croc/v11/src/utils\""},
@@ -89,6 +121,11 @@ func Write(module, dir string) (string, error) {
 		}
 		replacements[original] = replacement
 	}
+	progress := filepath.Join(dir, "crocgui_progress.go")
+	if err := os.WriteFile(progress, []byte(progressSource), 0600); err != nil {
+		return "", err
+	}
+	replacements[filepath.Join(module, "src", "croc", "crocgui_progress.go")] = progress
 	data, err := json.Marshal(struct{ Replace map[string]string }{replacements})
 	if err != nil {
 		return "", err

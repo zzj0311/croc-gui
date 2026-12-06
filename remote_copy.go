@@ -18,14 +18,16 @@ type copyRequest struct {
 }
 
 type copyProgress struct {
-	State    string `json:"state"`
-	Route    route  `json:"route,omitempty"`
-	Percent  int    `json:"percent"`
-	Bytes    int64  `json:"bytes"`
-	Message  string `json:"message,omitempty"`
-	Accepted bool   `json:"accepted"`
-	Settled  bool   `json:"settled"`
-	Retry    bool   `json:"retry"`
+	State       string `json:"state"`
+	Route       route  `json:"route,omitempty"`
+	Percent     int    `json:"percent"`
+	Bytes       int64  `json:"bytes"`
+	Transferred *int64 `json:"transferred,omitempty"`
+	Resumed     int64  `json:"resumed,omitempty"`
+	Message     string `json:"message,omitempty"`
+	Accepted    bool   `json:"accepted"`
+	Settled     bool   `json:"settled"`
+	Retry       bool   `json:"retry"`
 }
 
 type copyRecord struct {
@@ -165,6 +167,7 @@ func progressForCopy(j *job) copyProgress {
 	retry := (j.State == "failed" || j.State == "cancelled") && !j.running && j.Message != errSourceChanged.Error()
 	return copyProgress{
 		State: j.State, Route: j.Route, Percent: j.Percent, Bytes: j.Bytes, Message: j.Message,
+		Transferred: j.Transferred, Resumed: j.Resumed,
 		Accepted: true, Settled: terminal(j.State) && !j.running, Retry: retry,
 	}
 }
@@ -274,6 +277,10 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 
 	j.copyAccepted = progress.Accepted
 	j.Route, j.Percent, j.Bytes = progress.Route, progress.Percent, progress.Bytes
+	j.Transferred, j.Resumed = progress.Transferred, progress.Resumed
+	if progress.State == "complete" && j.Transferred == nil {
+		j.Transferred = new(j.Bytes)
+	}
 	if progress.Settled {
 		j.State, j.Message, j.Retry = progress.State, progress.Message, progress.Retry
 		j.finished = time.Now()

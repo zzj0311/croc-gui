@@ -372,7 +372,11 @@ function renderTransfers() {
     const direction = job.kind === "copy" ? peer + " → " + destination : receiver ? "From " + peer : "To " + peer;
     const details = [direction, jobStates[job.state] || job.state];
     if (job.route) details.push(routes[job.route]);
-    if (job.bytes > 0) details.push(byteText(job.bytes));
+    if (job.transferred != null || job.bytes > 0) {
+      const transferred = job.transferred == null ? "—" : byteText(job.transferred);
+      details.push(transferred + " / " + byteText(job.bytes));
+    }
+    if (job.resumed > 0) details.push("Resumed with " + byteText(job.resumed));
     label.append(node("strong", "", job.name), node("small", "", details.join(" · ")));
     if (!terminal.has(job.state)) {
       const progress = node("progress");

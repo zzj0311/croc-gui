@@ -188,7 +188,7 @@ func (m *jobs) sendJob(j *job) {
 	if err != nil && !errors.Is(err, errSourceChanged) && j.ctx.Err() == nil && s.route == directRoute &&
 		(!errors.As(err, &rejected) || string(rejected) == directUnavailable) &&
 		m.store.snapshot().Relay.Address != "" {
-		m.describe(j, "connecting", relayRoute, -1)
+		m.connectTransfer(j, relayRoute)
 		m.links.forceRelay(j.Peer)
 		m.notify(j.Peer, "relay-wake", nil)
 		ctx, cancel := context.WithTimeout(j.ctx, 40*time.Second)
@@ -256,11 +256,11 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 	} else if cfg.Address != "" {
 		cfg.Address = s.conn.RemoteAddr().String()
 	}
-	m.describe(j, "connecting", s.route, -1)
+	m.connectTransfer(j, s.route)
 	work := filepath.Join(j.dir, req.Attempt)
 	p, err := m.startSourceWorker(ctx, j, crocSpec{
 		Work: work, Code: req.Code, Route: s.route, Relay: cfg,
-		Port: base, Progress: func(percent int) { m.describe(j, "transferring", s.route, percent) },
+		Port: base, Progress: func(p crocProgress) { m.transferProgress(j, s.route, p) },
 	})
 	if err != nil {
 		return "", err
@@ -394,6 +394,7 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	ctx, cancel := context.WithCancel(j.ctx)
 	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
+	j.Transferred, j.Resumed = nil, 0
 	destination := m.store.snapshot().ReceiveDir
 	m.workerLocked(func() { m.runReceive(j, a, s.route, cfg, endpoint, req, destination) })
 	return nil
@@ -488,7 +489,7 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	p, err := startCroc(a.ctx, crocSpec{
 		Binary: m.binary, Work: filepath.Join(dir, "croc"), Code: req.Code,
 		Route: via, Relay: cfg, Endpoint: endpoint, Output: inbox,
-		Progress: func(percent int) { m.describe(j, "transferring", via, percent) },
+		Progress: func(p crocProgress) { m.transferProgress(j, via, p) },
 	})
 	if err != nil {
 		return "", err

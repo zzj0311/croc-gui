@@ -12,6 +12,8 @@ Drop files or folders onto a paired device in the dashboard, or use the native f
 
 For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
 
+The transfer queue shows the bytes processed out of the total payload size. **Resumed with** shows how many bytes croc reused from the receiver. Croc can reuse partial files when it reconnects within an active attempt. Clicking **Retry** after a task ends starts a fresh attempt.
+
 **Full read access** lets a paired peer browse, fetch, and request copies of readable files on this device. You can revoke it in **Manage access**. The file browser excludes symbolic links, special files, app data, and croc-protected paths. Both transfer endpoints must remain online for a transfer.
 
 To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
@@ -28,7 +30,7 @@ To allow a paired computer to trigger an update, select it on the receiving devi
 
 ## Build
 
-Use Go 1.27.4. Build an archive from the project root. The packaging command builds the Wails desktop app with a small sender-only overlay on croc 11.6.8. It also bundles the stock croc CLI for receiving and diagnostics.
+Use Go 1.27.4. Build an archive from the project root. The packaging command builds the Wails desktop app and bundles the croc 11.6.8 CLI with an overlay for in-place sends and byte counts.
 
 ```sh
 go run ./cmd/package

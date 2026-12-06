@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -67,7 +66,7 @@ type crocSpec struct {
 	Port     int
 	Source   string
 	Output   string
-	Progress func(int)
+	Progress func(crocProgress)
 }
 
 func freshCode() string {
@@ -147,7 +146,9 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 		}
 		args = append(args, "--", spec.Source)
 	} else {
-		args = append(args, "--out", spec.Output)
+		// Croc may have already written part of a file in our private inbox
+		// when it reconnects. Allow it to request missing chunks without stdin.
+		args = append(args, "--overwrite", "--out", spec.Output)
 	}
 	cmd := exec.CommandContext(ctx, spec.Binary, args...)
 	hideChildWindow(cmd)
@@ -156,13 +157,13 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 	return launchCroc(ctx, cmd, spec.Progress)
 }
 
-func launchCroc(ctx context.Context, cmd *exec.Cmd, progress func(int)) (*crocProcess, error) {
+func launchCroc(ctx context.Context, cmd *exec.Cmd, progress func(crocProgress)) (*crocProcess, error) {
 	cmd.WaitDelay = 2 * time.Second
-	output := io.Discard
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if progress != nil {
-		output = &progressOutput{progress: progress}
+		cmd.Env = append(cmd.Env, "CROC_GUI_PROGRESS=1")
+		cmd.Stdout = &progressOutput{report: progress}
 	}
-	cmd.Stdout, cmd.Stderr = output, output
 	// Child output includes transfer invitations. Keep it out of user-visible
 	// errors and logs. Only extract progress numbers.
 	p := &crocProcess{done: make(chan struct{})}
@@ -198,21 +199,51 @@ func crocEnv(work, code string) []string {
 	return append(env, "CROC_CONFIG_DIR="+work, "CROC_SECRET="+code, "NO_COLOR=1", "TERM=dumb")
 }
 
-var percentPattern = regexp.MustCompile(`(?:^|[^0-9])([0-9]{1,3})%`)
+type crocProgress struct {
+	transferred int64
+	resumed     int64
+}
 
 type progressOutput struct {
-	progress func(int)
+	report  func(crocProgress)
+	line    []byte
+	discard bool
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
-	matches := percentPattern.FindAllSubmatch(data, -1)
-	if len(matches) != 0 {
-		percent, err := strconv.Atoi(string(matches[len(matches)-1][1]))
-		if err == nil && percent <= 100 {
-			o.progress(min(percent, 99))
+	count := len(data)
+	for len(data) > 0 {
+		part, rest, complete := bytes.Cut(data, []byte{'\n'})
+		if !o.discard {
+			if len(o.line)+len(part) <= 96 {
+				o.line = append(o.line, part...)
+			} else {
+				o.discard = true
+			}
 		}
+		if !complete {
+			break
+		}
+		if !o.discard {
+			o.readLine()
+		}
+		o.line, o.discard = o.line[:0], false
+		data = rest
 	}
-	return len(data), nil
+	return count, nil
+}
+
+func (o *progressOutput) readLine() {
+	data, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_PROGRESS "))
+	if !ok {
+		return
+	}
+	transferred, resumed, _ := bytes.Cut(data, []byte{' '})
+	done, doneErr := strconv.ParseInt(string(transferred), 10, 64)
+	reused, reusedErr := strconv.ParseInt(string(resumed), 10, 64)
+	if doneErr == nil && reusedErr == nil && 0 <= reused && reused <= done {
+		o.report(crocProgress{done, reused})
+	}
 }
 
 func chooseCrocPort() (int, error) {

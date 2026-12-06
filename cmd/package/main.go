@@ -109,8 +109,7 @@ func pack(target, output, version string) error {
 	if err := run(root, env, goBinary(), append(args, ".")...); err != nil {
 		return err
 	}
-	// Use an isolated build module so packaging the CLI cannot change the
-	// application's module graph or source checkout.
+	// Keep the CLI's dependency graph independent of the desktop app.
 	module := filepath.Join(temp, "croc-build")
 	if err := os.Mkdir(module, 0755); err != nil {
 		return err
@@ -119,8 +118,12 @@ func pack(target, output, version string) error {
 	if err := os.WriteFile(filepath.Join(module, "go.mod"), []byte(mod), 0644); err != nil {
 		return err
 	}
+	if err := run(module, env, goBinary(), "mod", "edit", "-replace="+crocModule+"="+patched); err != nil {
+		return err
+	}
 	croc := filepath.Join(binDir, "croc"+suffix)
-	if err := run(module, env, goBinary(), "build", "-mod=mod", "-trimpath", "-tags", "croc_no_tailcat", "-o", croc, crocModule); err != nil {
+	if err := run(module, env, goBinary(), "build", "-mod=mod", "-trimpath", "-overlay", overlay,
+		"-tags", "croc_no_tailcat", "-o", croc, crocModule); err != nil {
 		return err
 	}
 	if err := copyFile(filepath.Join(source, "LICENSE"), filepath.Join(packageDir, "croc-LICENSE.txt")); err != nil {
