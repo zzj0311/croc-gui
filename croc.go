@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +68,7 @@ type crocSpec struct {
 	Source   string
 	Output   string
 	Progress func(crocProgress)
+	Path     func(crocPath)
 }
 
 func freshCode() string {
@@ -155,18 +157,18 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 	hideChildWindow(cmd)
 	cmd.Dir = spec.Work
 	cmd.Env = env
-	return launchCroc(ctx, cmd, spec.Progress)
+	return launchCroc(ctx, cmd, spec)
 }
 
-func launchCroc(ctx context.Context, cmd *exec.Cmd, progress func(crocProgress)) (*crocProcess, error) {
+func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess, error) {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if progress != nil {
+	if spec.Progress != nil || spec.Path != nil {
 		cmd.Env = append(cmd.Env, "CROC_GUI_PROGRESS=1")
-		cmd.Stdout = &progressOutput{report: progress}
+		cmd.Stdout = &progressOutput{report: spec.Progress, path: spec.Path}
 	}
 	// Child output includes transfer invitations. Keep it out of user-visible
-	// errors and logs. Only extract progress numbers.
+	// errors and logs. Only extract the progress and socket records.
 	p := &crocProcess{done: make(chan struct{})}
 	if err := cmd.Start(); err != nil {
 		return nil, errors.New("unable to launch bundled croc")
@@ -203,10 +205,14 @@ func crocEnv(work, code string) []string {
 type crocProgress struct {
 	transferred int64
 	resumed     int64
+	payload     int64 // -1 when an older croc binary supplies no payload counter.
 }
+
+type crocPath struct{ local, remote netip.Addr }
 
 type progressOutput struct {
 	report  func(crocProgress)
+	path    func(crocPath)
 	line    []byte
 	discard bool
 }
@@ -216,7 +222,7 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 	for len(data) > 0 {
 		part, rest, complete := bytes.Cut(data, []byte{'\n'})
 		if !o.discard {
-			if len(o.line)+len(part) <= 96 {
+			if len(o.line)+len(part) <= 384 {
 				o.line = append(o.line, part...)
 			} else {
 				o.discard = true
@@ -235,15 +241,33 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 }
 
 func (o *progressOutput) readLine() {
-	data, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_PROGRESS "))
-	if !ok {
+	if data, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_PATH ")); ok && o.path != nil {
+		local, remote, found := bytes.Cut(data, []byte{'\t'})
+		left, leftErr := netip.ParseAddr(string(local))
+		right, rightErr := netip.ParseAddr(string(remote))
+		if found && leftErr == nil && rightErr == nil {
+			o.path(crocPath{left.Unmap(), right.Unmap()})
+		}
 		return
 	}
-	transferred, resumed, _ := bytes.Cut(data, []byte{' '})
+	data, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_PROGRESS "))
+	if !ok || o.report == nil {
+		return
+	}
+	transferred, rest, _ := bytes.Cut(data, []byte{' '})
+	resumed, payload, hasPayload := bytes.Cut(rest, []byte{' '})
 	done, doneErr := strconv.ParseInt(string(transferred), 10, 64)
 	reused, reusedErr := strconv.ParseInt(string(resumed), 10, 64)
+	moved := int64(-1)
+	if hasPayload {
+		var err error
+		moved, err = strconv.ParseInt(string(payload), 10, 64)
+		if err != nil || moved < 0 {
+			return
+		}
+	}
 	if doneErr == nil && reusedErr == nil && 0 <= reused && reused <= done {
-		o.report(crocProgress{done, reused})
+		o.report(crocProgress{done, reused, moved})
 	}
 }
 

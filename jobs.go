@@ -19,25 +19,28 @@ const (
 )
 
 type jobView struct {
-	ID          string    `json:"id"`
-	Peer        string    `json:"peer"`
-	Target      string    `json:"target,omitempty"`
-	Kind        string    `json:"kind"`
-	Name        string    `json:"name"`
-	State       string    `json:"state"`
-	Route       route     `json:"route,omitempty"`
-	Percent     int       `json:"percent"`
-	Bytes       int64     `json:"bytes"`
-	Transferred *int64    `json:"transferred,omitempty"`
-	Resumed     int64     `json:"resumed,omitempty"`
-	Created     time.Time `json:"created"`
-	Message     string    `json:"message,omitempty"`
-	Destination string    `json:"destination,omitempty"`
-	Retry       bool      `json:"retry"`
+	transferPath
+	BytesPerSecond float64   `json:"bytesPerSecond,omitempty"`
+	ID             string    `json:"id"`
+	Peer           string    `json:"peer"`
+	Target         string    `json:"target,omitempty"`
+	Kind           string    `json:"kind"`
+	Name           string    `json:"name"`
+	State          string    `json:"state"`
+	Route          route     `json:"route,omitempty"`
+	Percent        int       `json:"percent"`
+	Bytes          int64     `json:"bytes"`
+	Transferred    *int64    `json:"transferred,omitempty"`
+	Resumed        int64     `json:"resumed,omitempty"`
+	Created        time.Time `json:"created"`
+	Message        string    `json:"message,omitempty"`
+	Destination    string    `json:"destination,omitempty"`
+	Retry          bool      `json:"retry"`
 }
 
 type job struct {
 	jobView
+	meter         payloadMeter
 	ctx           context.Context
 	cancel        context.CancelFunc
 	dir           string
@@ -124,8 +127,10 @@ func (m *jobs) views() []jobView {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	result := make([]jobView, 0, len(m.items))
+	now := time.Now()
 	for _, j := range m.items {
 		view := j.jobView
+		view.BytesPerSecond = j.liveRate(now)
 		if j.updatePackage != nil {
 			view.Destination = ""
 		}
@@ -139,12 +144,13 @@ func (m *jobs) views() []jobView {
 	return result
 }
 
-func (m *jobs) connectTransfer(j *job, via route) {
+func (m *jobs) connectTransfer(j *job, via route, fellBack bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !terminal(j.State) && j.ctx.Err() == nil {
 		j.State, j.Route, j.Percent = "connecting", via, -1
 		j.Transferred, j.Resumed = nil, 0
+		j.transferPath, j.meter = transferPath{FellBack: fellBack}, payloadMeter{}
 		j.updated = time.Now()
 	}
 }
@@ -161,6 +167,7 @@ func (m *jobs) transferProgress(j *job, via route, progress crocProgress) {
 		j.Percent = min(int(100*float64(progress.transferred)/float64(j.Bytes)), 99)
 	}
 	j.updated = time.Now()
+	j.meter.observe(j.updated, progress.payload)
 }
 
 func (m *jobs) finishLocked(j *job, err error, destination string) {

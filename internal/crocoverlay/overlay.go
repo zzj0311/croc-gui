@@ -36,10 +36,21 @@ func Write(module, dir string) (string, error) {
 		c.guiProgress.begin(c.FilesToTransfer, c.FilesToTransferCurrentNum, byteToDo)
 	}
 	if byteToDo > 0 {`},
+			{"\tvar decompressedBuffer []byte\n\tfor {", "\tvar decompressedBuffer []byte\n\tvar guiPathReported bool\n\tfor {"},
 			{"\t\tc.TotalSent += int64(len(data[8:]))", `		if p := c.guiProgress; p != nil {
+			if !guiPathReported {
+				guiPathReported = true
+				p.observe(dataConn.Connection())
+			}
 			p.advance(nil, int64(len(data[8:])))
 		}
 		c.TotalSent += int64(len(data[8:]))`},
+			{"\tvar compressedBuffer []byte\n\tfor {", "\tvar compressedBuffer []byte\n\tvar guiPathReported bool\n\tfor {"},
+			{"\t\t\tif queue.progress != nil {", `			if !guiPathReported && c.guiProgress != nil {
+				guiPathReported = true
+				c.guiProgress.observe(dataConn.Connection())
+			}
+			if queue.progress != nil {`},
 			{"\tcase message.TypeFinished:\n\t\terr = message.Send", `	case message.TypeFinished:
 		if c.Options.IsSender && c.Options.OpenSource != nil {
 			for index := range c.FilesToTransfer {

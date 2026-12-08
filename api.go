@@ -36,12 +36,13 @@ type api struct {
 }
 
 type deviceView struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Paired bool   `json:"paired"`
-	Read   bool   `json:"read"`
-	Update bool   `json:"update"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Status         string `json:"status"`
+	ControlAdapter string `json:"controlAdapter,omitempty"`
+	Paired         bool   `json:"paired"`
+	Read           bool   `json:"read"`
+	Update         bool   `json:"update"`
 }
 
 type configView struct {
@@ -217,11 +218,11 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
 	}
 	for id, p := range cfg.Peers {
-		status := "offline"
+		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update}
 		if s := a.links.current(id, ""); s != nil {
-			status = string(s.route)
+			view.Status, view.ControlAdapter = string(s.route), s.adapter
 		}
-		data.Devices = append(data.Devices, deviceView{ID: id, Name: p.Name, Status: status, Paired: true, Read: p.Read, Update: p.Update})
+		data.Devices = append(data.Devices, view)
 	}
 	for _, d := range a.links.discoveries() {
 		if _, paired := cfg.Peers[d.ID]; !paired {

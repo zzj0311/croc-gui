@@ -48,6 +48,7 @@ type afterRPCReply struct {
 type session struct {
 	peer      string
 	route     route
+	adapter   string
 	tunnel    bool
 	preferred bool
 	conn      net.Conn
@@ -373,6 +374,7 @@ func (l *links) secure(ctx context.Context, raw net.Conn, expected string, via r
 	id, _ := certID(conn.ConnectionState().PeerCertificates[0])
 	s := &session{
 		peer: id, route: via, conn: conn, preferred: client == (l.store.id < id),
+		adapter: socketAdapter(raw.LocalAddr()),
 		pending: make(map[string]chan packet), done: make(chan struct{}),
 	}
 	if via == directRoute {

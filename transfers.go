@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,16 +35,20 @@ type offer struct {
 	Port     int           `json:"port,omitempty"`
 	Bytes    int64         `json:"bytes"`
 	Update   *signedUpdate `json:"update,omitempty"`
+	FellBack bool          `json:"fellBack,omitempty"`
 }
 
 type jobRequest struct {
-	ID      string `json:"id"`
-	Attempt string `json:"attempt,omitempty"`
+	ID             string   `json:"id"`
+	Attempt        string   `json:"attempt,omitempty"`
+	SourceAdapters []string `json:"sourceAdapters,omitempty"`
 }
 
 type receiveResult struct {
-	State   string `json:"state"`
-	Message string `json:"message,omitempty"`
+	State               string       `json:"state"`
+	Message             string       `json:"message,omitempty"`
+	DestinationAdapters []string     `json:"destinationAdapters,omitempty"`
+	ObservedSource      []netip.Addr `json:"observedSource,omitempty"`
 }
 
 type receiveAttempt struct {
@@ -50,7 +56,7 @@ type receiveAttempt struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
-	result receiveResult // Published by closing done.
+	result receiveResult // Protected by jobs.mu.
 }
 
 func (a *receiveAttempt) finished() bool {
@@ -189,12 +195,11 @@ func (m *jobs) sendJob(j *job) {
 		m.reportFetchFailure(j)
 		return
 	}
-	attempt, err := m.sendAttempt(j, s)
+	attempt, err := m.sendAttempt(j, s, false)
 	var rejected peerError
 	if err != nil && !errors.Is(err, errSourceChanged) && j.ctx.Err() == nil && s.route == directRoute &&
 		(!errors.As(err, &rejected) || string(rejected) == directUnavailable) &&
 		m.store.snapshot().Relay.Address != "" {
-		m.connectTransfer(j, relayRoute)
 		m.links.forceRelay(j.Peer)
 		m.notify(j.Peer, "relay-wake", nil)
 		ctx, cancel := context.WithTimeout(j.ctx, 40*time.Second)
@@ -204,15 +209,17 @@ func (m *jobs) sendJob(j *job) {
 			if attempt != "" {
 				var previous receiveResult
 				ctx, cancel := context.WithTimeout(j.ctx, 7*time.Second)
-				routeErr = via.call(ctx, "abort", jobRequest{j.ID, attempt}, &previous)
+				routeErr = via.call(ctx, "abort", jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: m.sourceAdapters(j)}, &previous)
 				cancel()
 				if routeErr == nil && previous.State == "complete" {
+					m.recordReceiverPath(j, directRoute, previous, make(map[netip.Addr]string))
+					m.reportSourcePath(j, attempt)
 					m.finish(j, nil, "")
 					return
 				}
 			}
 			if routeErr == nil {
-				attempt, err = m.sendAttempt(j, via)
+				attempt, err = m.sendAttempt(j, via, true)
 			} else {
 				err = routeErr
 			}
@@ -222,7 +229,7 @@ func (m *jobs) sendJob(j *job) {
 	}
 	if err != nil {
 		m.reportFetchFailure(j)
-		m.notify(j.Peer, "end", jobRequest{j.ID, attempt})
+		m.notify(j.Peer, "end", jobRequest{ID: j.ID, Attempt: attempt})
 	}
 	m.finish(j, err, "")
 }
@@ -233,7 +240,7 @@ func (m *jobs) reportFetchFailure(j *job) {
 	}
 }
 
-func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
+func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	if err := j.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -245,7 +252,7 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 	}
 	ctx, cancel := context.WithCancel(j.ctx)
 	defer cancel()
-	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes}
+	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes, FellBack: fellBack}
 	if j.updatePackage != nil {
 		req.Update = &j.updatePackage.proof
 	}
@@ -265,11 +272,12 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 	} else if cfg.Address != "" {
 		cfg.Address = s.conn.RemoteAddr().String()
 	}
-	m.connectTransfer(j, s.route)
+	m.connectTransfer(j, s.route, fellBack)
 	work := filepath.Join(j.dir, req.Attempt)
 	spec := crocSpec{
 		Binary: m.binary, Work: work, Code: req.Code, Route: s.route, Relay: cfg,
 		Port: base, Progress: func(p crocProgress) { m.transferProgress(j, s.route, p) },
+		Path: func(path crocPath) { m.senderPath(j, s.route, path) },
 	}
 	var p *crocProcess
 	var err error
@@ -303,7 +311,8 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 		j.State = "transferring"
 	}
 	m.mu.Unlock()
-	request := jobRequest{j.ID, req.Attempt}
+	request := jobRequest{ID: j.ID, Attempt: req.Attempt}
+	mapped := make(map[netip.Addr]string)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	processDone := p.done
@@ -327,6 +336,7 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 			return req.Attempt, errors.New("did not receive the destination's completion confirmation")
 		case <-ticker.C:
 			var result receiveResult
+			request.SourceAdapters = m.sourceAdapters(j)
 			poll, stop := context.WithTimeout(ctx, 4*time.Second)
 			err := m.links.call(poll, j.Peer, "status", request, &result)
 			stop()
@@ -335,6 +345,10 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 					return req.Attempt, errors.New("direct control connection was lost")
 				}
 				continue
+			}
+			m.recordReceiverPath(j, s.route, result, mapped)
+			if result.State != "transferring" && !slices.Equal(request.SourceAdapters, m.sourceAdapters(j)) {
+				m.reportSourcePath(j, req.Attempt)
 			}
 			switch result.State {
 			case "complete":
@@ -347,6 +361,18 @@ func (m *jobs) sendAttempt(j *job, s *session) (string, error) {
 			}
 		}
 	}
+}
+
+// Short transfers may complete before the receiver's first status response.
+// Send any newly learned source adapters back for its history row.
+func (m *jobs) reportSourcePath(j *job, attempt string) {
+	adapters := m.sourceAdapters(j)
+	if len(adapters) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(j.ctx, 2*time.Second)
+	defer cancel()
+	_ = m.links.call(ctx, j.Peer, "status", jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: adapters}, nil)
 }
 
 func (m *jobs) receiveOffer(s *session, req offer) error {
@@ -440,8 +466,10 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	}
 	ctx, cancel := context.WithCancel(j.ctx)
 	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	fellBack := s.route == relayRoute && (req.FellBack || j.Route == directRoute)
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
 	j.Transferred, j.Resumed = nil, 0
+	j.transferPath, j.meter = transferPath{FellBack: fellBack}, payloadMeter{}
 	destination := m.store.snapshot().ReceiveDir
 	if pkg != nil {
 		destination = j.dir
@@ -495,7 +523,7 @@ func (m *jobs) runReceive(j *job, a *receiveAttempt, via route, cfg relayConfig,
 			j.State, j.Percent = "waiting", -1
 		}
 	default:
-		a.result = receiveResult{"failed", err.Error()}
+		a.result.State, a.result.Message = "failed", err.Error()
 		if !terminal(j.State) {
 			j.State, j.Message = "waiting", err.Error()
 		}
@@ -540,6 +568,7 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 		Binary: m.binary, Work: filepath.Join(dir, "croc"), Code: req.Code,
 		Route: via, Relay: cfg, Endpoint: endpoint, Output: inbox,
 		Progress: func(p crocProgress) { m.transferProgress(j, via, p) },
+		Path:     func(path crocPath) { m.receiverPath(j, a, via, path) },
 	})
 	if err != nil {
 		return "", err
@@ -618,24 +647,28 @@ func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, 
 		m.mu.Unlock()
 		return receiveResult{}, nil
 	}
+	if req.Attempt == a.id {
+		j.SourceAdapters = addAdapters(j.SourceAdapters, req.SourceAdapters...)
+	}
 	if method == "end" && !terminal(j.State) {
 		m.finishLocked(j, errors.New("the sending device could not finish this transfer"), "")
 	}
 	if method == "abort" {
 		a.cancel()
-	}
-	m.mu.Unlock()
-	if method == "abort" {
+		m.mu.Unlock()
 		select {
 		case <-a.done:
 		case <-time.After(6 * time.Second):
 			return receiveResult{}, errors.New("the previous transfer did not stop")
 		}
+		m.mu.Lock()
 	}
-	if a.finished() {
-		return a.result, nil
+	result := a.result
+	if result.State == "" {
+		result.State = "transferring"
 	}
-	return receiveResult{State: "transferring"}, nil
+	m.mu.Unlock()
+	return result, nil
 }
 
 func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {

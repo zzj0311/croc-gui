@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -85,6 +86,9 @@ func TestCopyBetweenPeers(t *testing.T) {
 			connectFixtureDirect(t, controller, source)
 			if job := waitForJob(t, controller.jobs, view.ID, "complete"); job.Route != via || job.Peer != source.store.id || job.Target != req.Target {
 				t.Fatalf("dashboard did not recover source and destination progress: %+v", job)
+			} else {
+				adapter := socketAdapter(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				requireTransferAdapters(t, job, adapter)
 			}
 			if err := controller.links.call(t.Context(), source.store.id, "copy-start", req, nil); err != nil {
 				t.Fatal(err)

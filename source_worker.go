@@ -38,7 +38,7 @@ func (m *jobs) startSourceWorker(ctx context.Context, j *job, spec crocSpec) (*c
 	cmd.Dir = spec.Work
 	cmd.Env = append(crocEnv(spec.Work, spec.Code), "CROC_PASS="+spec.Relay.Password)
 	cmd.Stdin = bytes.NewReader(data)
-	return launchCroc(ctx, cmd, spec.Progress)
+	return launchCroc(ctx, cmd, spec)
 }
 
 func senderPorts(port int) []string {

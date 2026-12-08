@@ -165,6 +165,11 @@ type testDevice struct {
 
 func fixtureDevice(t *testing.T, binary string, relay relayConfig) testDevice {
 	t.Helper()
+	return fixtureDeviceAt(t, binary, relay, "127.0.0.1")
+}
+
+func fixtureDeviceAt(t *testing.T, binary string, relay relayConfig, host string) testDevice {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	s := testStore(t)
 	work := filepath.Join(s.dir, "work")
@@ -179,7 +184,7 @@ func fixtureDevice(t *testing.T, binary string, relay relayConfig) testDevice {
 	}
 	m := newJobs(ctx, s, binary, work)
 	m.worker = os.Getenv("CROCGUI_TEST_APP")
-	l, err := startLinks(ctx, s, "127.0.0.1:0", m.handleRPC)
+	l, err := startLinks(ctx, s, net.JoinHostPort(host, "0"), m.handleRPC)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -236,6 +241,11 @@ func TestDirectDataFailureFallsBackToRelay(t *testing.T) {
 	a.links.updateRelayWorkers(a.store.snapshot())
 	b.links.updateRelayWorkers(b.store.snapshot())
 	sendFixture(t, a, b, bytes.Repeat([]byte("fallback"), 2500), relayRoute)
+	for _, device := range []testDevice{a, b} {
+		if views := device.jobs.views(); len(views) != 1 || !views[0].FellBack {
+			t.Fatalf("fallback was not recorded in history: %+v", views)
+		}
+	}
 }
 
 func waitForRoute(t *testing.T, d testDevice, id string, via route) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,4 +126,51 @@ func isTunnelEndpoint(interfaces []lanInterface, addr net.Addr) bool {
 		}
 	}
 	return false
+}
+
+func socketAdapter(addr net.Addr) string {
+	if endpoint, ok := addr.(*net.TCPAddr); ok {
+		return adapterForIP(endpoint.AddrPort().Addr())
+	}
+	return ""
+}
+
+func adapterForIP(ip netip.Addr) string {
+	if !ip.IsValid() || ip.IsUnspecified() {
+		return ""
+	}
+	address := ip.Unmap().WithZone("")
+	adapters, _ := net.Interfaces()
+	var name string
+	for _, adapter := range adapters {
+		if zone := ip.Zone(); zone != "" && zone != adapter.Name && zone != strconv.Itoa(adapter.Index) {
+			continue
+		}
+		addrs, _ := adapter.Addrs()
+		for _, addr := range addrs {
+			subnet, ok := addr.(*net.IPNet)
+			if !ok || !subnet.IP.Equal(net.IP(address.AsSlice())) {
+				continue
+			}
+			if name != "" {
+				return "" // More than one adapter owns this unscoped address.
+			}
+			name = adapterLabel(adapter.Name)
+			break
+		}
+	}
+	return name
+}
+
+func adapterLabel(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasPrefix(normalized, "zt") && !strings.Contains(normalized, "zerotier"):
+		return "ZeroTier (" + name + ")"
+	case normalized == "meta", strings.Contains(normalized, "meta tunnel"),
+		strings.Contains(normalized, "mihomo"), strings.Contains(normalized, "clash"):
+		return "Clash TUN (" + name + ")"
+	default:
+		return name
+	}
 }

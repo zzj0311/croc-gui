@@ -44,6 +44,7 @@ small, .muted { color: var(--muted); font-size: .79rem; }
 .device-tag { border-radius: 7px; display: grid; place-items: center; height: 30px; background: #405e4a; color: #eff8e8; font-weight: 650; font-size: .78rem; }
 .device strong, .local strong { display: block; font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device small, .local small { display: block; color: #b5c7b9; margin-top: 3px; }
+.device small { overflow-wrap: anywhere; }
 .rail-empty { padding: 11px 7px; color: #b5c7b9; font-size: .82rem; line-height: 1.5; }
 .local { margin-top: 15px; padding: 13px 0 0 3px; border-top: 1px solid #344b3d; display: grid; grid-template-columns: 9px minmax(0, 1fr) 34px; gap: 9px; align-items: center; }
 .local-dot { height: 8px; width: 8px; background: var(--leaf); border-radius: 50%; }
@@ -55,6 +56,7 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 #title { overflow-wrap: anywhere; }
 .header-actions, .drop-actions, .panel-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .status { display: inline-flex; align-items: center; gap: 6px; border-radius: 25px; background: #e8ede7; padding: 6px 9px; color: #4a5d51; font-size: .77rem; font-weight: 650; white-space: nowrap; }
+.status[data-route="direct"], .status[data-route="relay"] { white-space: normal; overflow-wrap: anywhere; }
 .status::before { content: ""; height: 7px; width: 7px; background: #758878; border-radius: 50%; }
 .status[data-route="direct"] { background: #e4f0d9; color: #285235; }
 .status[data-route="direct"]::before { background: #518333; }
@@ -92,6 +94,7 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .transfer-icon { width: 33px; height: 33px; font-size: 1.05rem; }
 .transfer strong { display: block; font-size: .88rem; overflow-wrap: anywhere; }
 .transfer small { display: block; margin-top: 3px; }
+.payload-path { overflow-wrap: anywhere; }
 .transfer progress { display: block; width: min(100%, 250px); accent-color: #487450; margin-top: 6px; height: 8px; }
 .transfer .button { min-height: 32px; font-size: .75rem; }
 .transfer .field-message { margin: 4px 0 0; }

@@ -2,6 +2,8 @@ package croc
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -15,7 +17,9 @@ type guiTransferProgress struct {
 	unit      *guiProgressUnit
 	last      time.Time
 	resumed   int64
+	payload   int64
 	reconnect bool
+	paths     map[[2]netip.Addr]bool
 }
 
 type guiProgressUnit struct {
@@ -47,6 +51,7 @@ func (p *guiTransferProgress) begin(files []FileInfo, index int, missing int64) 
 func (p *guiTransferProgress) advance(unit *guiProgressUnit, delta int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.payload += delta
 	// The receiver calls under its file lock. Sender workers can finish
 	// draining an old unit after the receiver has requested the next file.
 	if unit == nil {
@@ -63,5 +68,26 @@ func (p *guiTransferProgress) advance(unit *guiProgressUnit, delta int64) {
 
 func (p *guiTransferProgress) emit() {
 	p.last = time.Now()
-	fmt.Fprintf(os.Stdout, "\nCROCGUI_PROGRESS %d %d\n", p.unit.offset+p.unit.done, p.resumed)
+	fmt.Fprintf(os.Stdout, "\nCROCGUI_PROGRESS %d %d %d\n", p.unit.offset+p.unit.done, p.resumed, p.payload)
+}
+
+// Report sockets that actually carried a file chunk, including data channels
+// added after a reconnect. Handshakes and probes do not call this method.
+func (p *guiTransferProgress) observe(conn net.Conn) {
+	local, localOK := conn.LocalAddr().(*net.TCPAddr)
+	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
+	if !localOK || !remoteOK {
+		return
+	}
+	path := [2]netip.Addr{local.AddrPort().Addr().Unmap(), remote.AddrPort().Addr().Unmap()}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.paths[path] || len(p.paths) >= 32 {
+		return
+	}
+	if p.paths == nil {
+		p.paths = make(map[[2]netip.Addr]bool)
+	}
+	p.paths[path] = true
+	fmt.Fprintf(os.Stdout, "\nCROCGUI_PATH %s\t%s\n", path[0], path[1])
 }

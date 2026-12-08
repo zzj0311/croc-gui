@@ -91,6 +91,24 @@ function online(peer) {
   return peer?.paired && (peer.status === "direct" || peer.status === "relay");
 }
 
+function controlText(peer) {
+  const route = routes[peer.status];
+  return online(peer) ? route + " · " + (peer.controlAdapter || "Adapter unknown") : route;
+}
+
+function payloadPathText(job, source, destination) {
+  if (!job.route) return terminal.has(job.state) ? "Payload path unavailable" : "Payload path pending";
+  const adapters = (names) => names?.length ? names.join(", ") : "Adapter unknown";
+  const route = routes[job.route] + (job.fellBack ? " (fallback)" : "");
+  return "Payload · " + route + " · " + source + ": " + adapters(job.sourceAdapters) +
+    " · " + destination + ": " + adapters(job.destinationAdapters);
+}
+
+function throughputText(bytesPerSecond) {
+  const format = (value) => value.toLocaleString(undefined, {maximumSignificantDigits: 3});
+  return format(bytesPerSecond * 8 / 1e6) + " Mbps (" + format(bytesPerSecond / 1e6) + " MB/s)";
+}
+
 function emptyElement(title, text, action) {
   const wrapper = node("div", "empty");
   const content = node("div");
@@ -115,7 +133,9 @@ function renderDevices() {
     row.dataset.peer = peer.id;
     if (peer.id === state.peer) row.setAttribute("aria-current", "true");
     const info = node("span");
-    info.append(node("strong", "", peer.name), node("small", "", routes[peer.status]));
+    const status = node("small", "", controlText(peer));
+    if (online(peer)) status.title = "Control connection · " + status.textContent;
+    info.append(node("strong", "", peer.name), status);
     row.append(node("span", "device-tag", initials(peer.name)), info);
     if (online(peer) && state.data.croc) {
       row.id = "peer-drop-" + peer.id;
@@ -138,7 +158,7 @@ function renderHeader() {
   byId("route").hidden = !peer;
   if (peer) {
     byId("route").dataset.route = peer.status;
-    byId("route").textContent = routes[peer.status];
+    byId("route").textContent = online(peer) ? "Control · " + controlText(peer) : controlText(peer);
   }
   byId("access-open").hidden = !peer?.paired;
   byId("peer-update-open").hidden = !online(peer);
@@ -371,13 +391,16 @@ function renderTransfers() {
     const destination = state.data.devices.find((entry) => entry.id === job.target)?.name || "Destination";
     const direction = job.kind === "copy" ? peer + " → " + destination : receiver ? "From " + peer : "To " + peer;
     const details = [direction, jobStates[job.state] || job.state];
-    if (job.route) details.push(routes[job.route]);
     if (job.transferred != null || job.bytes > 0) {
       const transferred = job.transferred == null ? "—" : byteText(job.transferred);
       details.push(transferred + " / " + byteText(job.bytes));
     }
     if (job.resumed > 0) details.push("Resumed with " + byteText(job.resumed));
+    if (job.bytesPerSecond > 0) details.push(throughputText(job.bytesPerSecond));
     label.append(node("strong", "", job.name), node("small", "", details.join(" · ")));
+    const sourceEndpoint = job.kind === "copy" ? peer : receiver ? "Peer" : "This PC";
+    const destEndpoint = job.kind === "copy" ? destination : receiver ? "This PC" : "Peer";
+    label.append(node("small", "payload-path", payloadPathText(job, sourceEndpoint, destEndpoint)));
     if (!terminal.has(job.state)) {
       const progress = node("progress");
       progress.max = 100;

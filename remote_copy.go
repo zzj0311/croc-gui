@@ -18,16 +18,18 @@ type copyRequest struct {
 }
 
 type copyProgress struct {
-	State       string `json:"state"`
-	Route       route  `json:"route,omitempty"`
-	Percent     int    `json:"percent"`
-	Bytes       int64  `json:"bytes"`
-	Transferred *int64 `json:"transferred,omitempty"`
-	Resumed     int64  `json:"resumed,omitempty"`
-	Message     string `json:"message,omitempty"`
-	Accepted    bool   `json:"accepted"`
-	Settled     bool   `json:"settled"`
-	Retry       bool   `json:"retry"`
+	transferPath
+	BytesPerSecond float64 `json:"bytesPerSecond,omitempty"`
+	State          string  `json:"state"`
+	Route          route   `json:"route,omitempty"`
+	Percent        int     `json:"percent"`
+	Bytes          int64   `json:"bytes"`
+	Transferred    *int64  `json:"transferred,omitempty"`
+	Resumed        int64   `json:"resumed,omitempty"`
+	Message        string  `json:"message,omitempty"`
+	Accepted       bool    `json:"accepted"`
+	Settled        bool    `json:"settled"`
+	Retry          bool    `json:"retry"`
 }
 
 type copyRecord struct {
@@ -166,6 +168,7 @@ func progressForCopy(j *job) copyProgress {
 	}
 	retry := (j.State == "failed" || j.State == "cancelled") && !j.running && j.Message != errSourceChanged.Error()
 	return copyProgress{
+		transferPath: j.transferPath, BytesPerSecond: j.liveRate(time.Now()),
 		State: j.State, Route: j.Route, Percent: j.Percent, Bytes: j.Bytes, Message: j.Message,
 		Transferred: j.Transferred, Resumed: j.Resumed,
 		Accepted: true, Settled: terminal(j.State) && !j.running, Retry: retry,
@@ -272,12 +275,19 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		if !j.copyCancel {
 			j.Message = "Waiting to reconnect to the source"
 		}
+		j.meter = payloadMeter{}
 		return false
 	}
 
 	j.copyAccepted = progress.Accepted
 	j.Route, j.Percent, j.Bytes = progress.Route, progress.Percent, progress.Bytes
 	j.Transferred, j.Resumed = progress.Transferred, progress.Resumed
+	j.transferPath = transferPath{
+		SourceAdapters:      addAdapters(nil, progress.SourceAdapters...),
+		DestinationAdapters: addAdapters(nil, progress.DestinationAdapters...),
+		FellBack:            progress.FellBack,
+	}
+	j.meter = payloadMeter{rate: max(0, progress.BytesPerSecond), lastData: time.Now()}
 	if progress.State == "complete" && j.Transferred == nil {
 		j.Transferred = new(j.Bytes)
 	}
