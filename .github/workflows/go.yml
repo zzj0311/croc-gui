@@ -56,10 +56,10 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
-          args=()
-          if [[ -n "$RELEASE_TAG" ]]; then args=(-version "$RELEASE_TAG"); fi
+          set --
+          if [[ -n "$RELEASE_TAG" ]]; then set -- -version "$RELEASE_TAG"; fi
           for arch in amd64 arm64; do
-            go run ./cmd/package -target "$TARGET_OS/$arch" -out "$OUT" "${args[@]}"
+            go run ./cmd/package -target "$TARGET_OS/$arch" -out "$OUT" "$@"
           done
       - name: Run packaged transfer tests
         shell: pwsh
