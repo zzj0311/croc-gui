@@ -54,7 +54,7 @@
       </section>
 
       <section class="panel transfer-panel" aria-labelledby="transfers-title">
-        <header class="panel-head"><div><h2 id="transfers-title">Transfers</h2></div><span id="active-count" class="muted"></span></header>
+        <header class="panel-head"><div><h2 id="transfers-title">Transfers</h2><span id="active-count" class="muted"></span></div><button type="button" id="clear-partials" class="button secondary" hidden>Clear saved partials</button></header>
         <div id="transfers" class="panel-body" aria-live="polite"></div>
       </section>
     </main>
@@ -128,6 +128,7 @@
     <div class="dialog-head"><h2 id="peer-update-title">Update device</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="peer-update-version"></p>
     <p id="peer-update-message" class="field-message" role="status"></p>
+    <p id="peer-update-progress" class="field-message" hidden></p>
     <div class="dialog-actions"><button type="button" class="button secondary close">Close</button><button type="button" class="button primary" id="peer-update-install" hidden>Install latest and restart</button></div>
   </dialog>
 
@@ -167,6 +168,7 @@
         <button type="button" class="button primary" id="install-update" hidden>Install and restart</button>
       </div>
       <p id="update-message" class="field-message" role="status"></p>
+      <p id="update-progress" class="field-message" hidden></p>
     </div>
     <p id="settings-message" class="field-message" role="status"></p>
     <div class="dialog-actions split">

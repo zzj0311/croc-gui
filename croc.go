@@ -58,20 +58,23 @@ type crocProcess struct {
 }
 
 type crocSpec struct {
-	Binary    string
-	Work      string
-	Code      string
-	Route     route
-	Relay     relayConfig
-	Endpoint  string
-	Port      int
-	Source    string
-	Output    string
-	Progress  func(crocProgress)
-	Path      func(crocPath)
-	NativeP2P bool
-	Transport func(string)
+	Binary       string
+	Work         string
+	Code         string
+	Route        route
+	Relay        relayConfig
+	Endpoint     string
+	Port         int
+	Source       string
+	Output       string
+	Progress     func(crocProgress)
+	Path         func(crocPath)
+	NativeP2P    bool
+	Transport    func(string)
+	VerifyResume bool
 }
+
+var errInvalidRetainedPayload = errors.New("saved bytes did not match the source and were discarded; retry to start fresh")
 
 func freshCode() string {
 	return randomID() + "-" + randomID() + "-" + randomID()
@@ -169,9 +172,14 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess, error) {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if spec.Progress != nil || spec.Path != nil || spec.Transport != nil {
+	var output *progressOutput
+	if spec.Progress != nil || spec.Path != nil || spec.Transport != nil || spec.VerifyResume {
 		cmd.Env = append(cmd.Env, "CROC_GUI_PROGRESS=1")
-		cmd.Stdout = &progressOutput{report: spec.Progress, path: spec.Path, transport: spec.Transport}
+		output = &progressOutput{report: spec.Progress, path: spec.Path, transport: spec.Transport}
+		cmd.Stdout = output
+	}
+	if spec.VerifyResume {
+		cmd.Env = append(cmd.Env, "CROC_GUI_VERIFY_RESUME=1")
 	}
 	if spec.NativeP2P {
 		cmd.Env = append(cmd.Env, "CROC_GUI_PREFER_P2P=1")
@@ -184,7 +192,16 @@ func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess
 	}
 	go func() {
 		defer close(p.done)
-		if err := cmd.Wait(); err != nil {
+		err := cmd.Wait()
+		if output != nil && output.invalidResume {
+			p.err = errInvalidRetainedPayload
+			return
+		}
+		if err == nil && spec.VerifyResume && !output.verifiedResume {
+			p.err = errInvalidRetainedPayload
+			return
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				p.err = ctx.Err()
 			} else if exit, ok := err.(*exec.ExitError); ok {
@@ -220,11 +237,13 @@ type crocProgress struct {
 type crocPath struct{ local, remote netip.Addr }
 
 type progressOutput struct {
-	report    func(crocProgress)
-	path      func(crocPath)
-	transport func(string)
-	line      []byte
-	discard   bool
+	report         func(crocProgress)
+	path           func(crocPath)
+	transport      func(string)
+	line           []byte
+	discard        bool
+	invalidResume  bool
+	verifiedResume bool
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
@@ -251,6 +270,14 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 }
 
 func (o *progressOutput) readLine() {
+	if bytes.Equal(o.line, []byte("CROCGUI_RESUME_INVALID")) {
+		o.invalidResume = true
+		return
+	}
+	if bytes.Equal(o.line, []byte("CROCGUI_RESUME_VERIFIED")) {
+		o.verifiedResume = true
+		return
+	}
 	if value, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_TRANSPORT ")); ok && o.transport != nil {
 		switch string(value) {
 		case "tcp", "p2p", "derp", "negotiating", "p2p-setup-failed", "p2p-listener-failed", "p2p-peer-failed":

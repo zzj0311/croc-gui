@@ -145,6 +145,7 @@ func run(parent context.Context, opt options) error {
 	links.pairing = a.pairing
 	go a.pairing.maintainIntroductions()
 	links.run()
+	manager.resumeCopyMonitoring()
 	if !opt.NoTray {
 		runDesktop, err := prepareDesktop(ctx, a, opt.Background || opt.NoBrowser)
 		if err != nil {

@@ -84,6 +84,18 @@ func (a *api) peerUpdateInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) requestPeerUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Version string `json:"version"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	if req.Version != "" {
+		if _, ok := stableVersion(req.Version); !ok {
+			reply(w, nil, errors.New("invalid update version"))
+			return
+		}
+	}
 	if !a.peerUpdates.TryLock() {
 		reply(w, nil, errors.New("another peer update is already in progress"))
 		return
@@ -112,7 +124,13 @@ func (a *api) requestPeerUpdate(w http.ResponseWriter, r *http.Request) {
 		reply(w, result, err)
 		return
 	}
-	view, pkg, err := a.cachedPeerUpdate(ctx, info)
+	view, pkg, err := a.cachedPeerUpdate(ctx, info, req.Version)
+	if errors.Is(err, errUpdateSelectionChanged) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "latest": view.Latest})
+		return
+	}
 	if err == nil && view.Available {
 		var id string
 		id, err = a.jobs.deliverUpdate(ctx, peer, pkg)
@@ -222,7 +240,7 @@ func (a *api) prepareRelease(ctx context.Context, expected, requestedBy string) 
 		return view, nil
 	}
 	err = a.startReleaseInstaller(requestedBy, func(archive string) error {
-		return downloadUpdate(ctx, asset, token, archive)
+		return downloadReleaseArchive(ctx, a.store.dir, view.Latest, asset, token, archive)
 	})
 	return view, err
 }

@@ -128,8 +128,9 @@ func (m *jobs) serveCopy(controller string, req copyRequest) (copyProgress, erro
 		return copyProgress{}, err
 	}
 	j.refs, j.requestedBy, j.copyRetryFrom = refs, controller, req.RetryOf
+	j.copyID = req.ID
 	if prior != nil {
-		j.plan, j.Bytes = prior.plan, prior.Bytes
+		j.plan, j.Bytes, j.resumeID = prior.plan, prior.Bytes, prior.continuation()
 	}
 	m.copies[key] = copyRecord{job: j}
 	m.startSenderLocked(j)
@@ -192,7 +193,7 @@ func (m *jobs) copy(source string, req copyRequest) (jobView, error) {
 			return j.jobView, nil
 		}
 	}
-	return m.startCopyLocked(source, req, "")
+	return m.startCopyLocked(source, req, "", "")
 }
 
 func (m *jobs) retryCopyLocked(old *job) (jobView, error) {
@@ -200,10 +201,10 @@ func (m *jobs) retryCopyLocked(old *job) (jobView, error) {
 	if old.copyAccepted {
 		req.RetryOf = old.remoteID
 	}
-	return m.startCopyLocked(old.Peer, req, old.Name)
+	return m.startCopyLocked(old.Peer, req, old.Name, old.continuation())
 }
 
-func (m *jobs) startCopyLocked(source string, req copyRequest, name string) (jobView, error) {
+func (m *jobs) startCopyLocked(source string, req copyRequest, name, resumeID string) (jobView, error) {
 	if _, paired := m.store.snapshot().Peers[req.Target]; !paired {
 		return jobView{}, errors.New("pair with the destination first")
 	}
@@ -219,11 +220,32 @@ func (m *jobs) startCopyLocked(source string, req copyRequest, name string) (job
 		return jobView{}, err
 	}
 	j.Target, j.remoteID, j.refs, j.copyRetryFrom = req.Target, req.ID, slices.Clone(req.Refs), req.RetryOf
+	j.resumeID = resumeID
+	if err := m.persistJobLocked(j); err != nil {
+		delete(m.items, j.ID)
+		j.cancel()
+		return jobView{}, err
+	}
 	if req.RetryOf != "" {
 		req.Refs = nil
 	}
 	m.workerLocked(func() { m.monitorCopy(j, req) })
 	return j.jobView, nil
+}
+
+func (m *jobs) resumeCopyMonitoring() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.items {
+		if j.Kind != "copy" || terminal(j.State) || j.ctx.Err() != nil {
+			continue
+		}
+		req := copyRequest{ID: j.remoteID, Target: j.Target, Refs: j.refs, RetryOf: j.copyRetryFrom}
+		if req.RetryOf != "" {
+			req.Refs = nil
+		}
+		m.workerLocked(func() { m.monitorCopy(j, req) })
+	}
 }
 
 func (m *jobs) monitorCopy(j *job, req copyRequest) {
@@ -279,6 +301,7 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		return false
 	}
 
+	accepted := j.copyAccepted
 	j.copyAccepted = progress.Accepted
 	j.Route, j.Percent, j.Bytes = progress.Route, progress.Percent, progress.Bytes
 	j.Transferred, j.Resumed = progress.Transferred, progress.Resumed
@@ -297,6 +320,7 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		j.State, j.Message, j.Retry = progress.State, progress.Message, progress.Retry
 		j.finished = time.Now()
 		j.cancel()
+		_ = m.persistJobLocked(j)
 		return true
 	}
 	switch {
@@ -306,6 +330,9 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		j.State, j.Message = "finishing", ""
 	default:
 		j.State, j.Message = progress.State, progress.Message
+	}
+	if accepted != j.copyAccepted || time.Since(j.persisted) > 30*time.Minute {
+		_ = m.persistJobLocked(j)
 	}
 	return false
 }

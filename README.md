@@ -14,7 +14,9 @@ Drop files or folders onto a paired device in the dashboard, or use the native f
 
 For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
 
-The transfer queue shows the bytes processed out of the total payload size. **Resumed with** shows how many bytes croc reused from the receiver. Croc can reuse partial files when it reconnects within an active attempt. Clicking **Retry** after a task ends starts a fresh attempt.
+The transfer queue shows the bytes processed out of the total payload size. **Resumed with** shows how many bytes croc reused from the receiver. With resume support on both endpoints, the receiving device keeps partial files after a failure, cancellation, or restart. Use **Retry** on the device that started the send, fetch, or peer copy. If the source changed, select the files again. Croc checks the full file digest before publishing resumed files.
+
+Inactive partials expire seven days after the last attempt stops. Use **Transfers → Clear saved partials** on the receiving device to free that space immediately. After cleanup, Retry downloads the payload again.
 
 **Full read access** lets a paired peer browse, fetch, and request copies of readable files on this device. You can revoke it in **Manage access**. The file browser excludes symbolic links, special files, app data, and croc-protected paths. Both transfer endpoints must remain online for a transfer.
 
@@ -46,6 +48,8 @@ Updates use the public [Croc GUI releases](https://github.com/zzj0311/croc-gui/r
 To allow a paired computer to trigger an update, select it on the receiving device and enable **Manage access → Allow remote updates**. On the controlling computer, select the receiving device, then choose **Update device → Install latest and restart**. Starting with v0.2.7 on both devices, the controller downloads and caches the package for the receiver's OS and architecture, and sends it over croc. The receiver verifies the GitHub Actions attestation and archive checksum offline. Save any GitHub token on the controller. Older peers use their existing GitHub updater to get to v0.2.7.
 
 The cache keeps the latest downloaded package per platform. When GitHub is unreachable or rate-limited, the controller can still deliver a verified cached version that is newer than the receiving device. Finish active transfers on the peer before installing.
+
+Interrupted GitHub downloads are kept for up to seven days. Use **Resume download** in Settings or **Update device** to continue. After a restart, Croc GUI waits for you to resume. It checks the release again and verifies the completed archive before installing or sending it.
 
 ## Build
 

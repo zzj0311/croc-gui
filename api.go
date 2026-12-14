@@ -60,14 +60,17 @@ type configView struct {
 	UpdateNotice   string `json:"updateNotice,omitempty"`
 	AskPairing     bool   `json:"askPairing"`
 	HeadlessLinux  bool   `json:"headlessLinux,omitempty"`
+	UpdatePlatform string `json:"updatePlatform"`
 }
 
 type dashboard struct {
-	Config  configView    `json:"config"`
-	Devices []deviceView  `json:"devices"`
-	Jobs    []jobView     `json:"jobs"`
-	Croc    bool          `json:"croc"`
-	Pairing []pairingView `json:"pairing,omitempty"`
+	Config          configView       `json:"config"`
+	Devices         []deviceView     `json:"devices"`
+	Jobs            []jobView        `json:"jobs"`
+	Croc            bool             `json:"croc"`
+	Pairing         []pairingView    `json:"pairing,omitempty"`
+	SavedPartials   int              `json:"savedPartials"`
+	UpdateDownloads []updateDownload `json:"updateDownloads,omitempty"`
 }
 
 func (a *api) handler() http.Handler {
@@ -77,6 +80,10 @@ func (a *api) handler() http.Handler {
 func (a *api) makeHandler(native bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", a.state)
+	mux.HandleFunc("POST /api/transfers/clear-partials", func(w http.ResponseWriter, _ *http.Request) {
+		n, err := a.jobs.cleanRetained(time.Now(), true)
+		reply(w, map[string]int{"removed": n}, err)
+	})
 	mux.HandleFunc("GET /api/invite", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, struct {
 			Invite string `json:"invite"`
@@ -224,8 +231,10 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 			RelayPassword: cfg.Relay.Password != "", AutoStart: cfg.AutoStart,
 			HasGitHubToken: cfg.GitHubToken != "", Version: releaseinfo.Version, UpdateNotice: string(notice),
 			AskPairing: cfg.AskPairing, HeadlessLinux: a.isHeadlessLinux(),
+			UpdatePlatform: packageLabel(),
 		},
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
+		SavedPartials: a.jobs.savedPartialCount(), UpdateDownloads: partialUpdateViews(a.store.dir),
 	}
 	if a.pairing != nil {
 		data.Pairing = a.pairing.views()

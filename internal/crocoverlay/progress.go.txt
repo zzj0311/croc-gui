@@ -1,13 +1,54 @@
 package croc
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"path"
 	"sync"
 	"time"
+
+	"github.com/schollz/croc/v11/src/utils"
 )
+
+func (c *Client) guiVerifyResume() error {
+	if c.guiResumeVerified || os.Getenv("CROC_GUI_VERIFY_RESUME") != "1" {
+		return nil
+	}
+	if err := c.guiVerifySavedFiles(); err != nil {
+		if c.clientContext().Err() == nil {
+			fmt.Fprintln(os.Stdout, "\nCROCGUI_RESUME_INVALID")
+		}
+		return err
+	}
+	c.guiResumeVerified = true
+	return nil
+}
+
+func (c *Client) guiVerifySavedFiles() error {
+	if len(c.FilesToTransfer) == 0 {
+		return nil
+	}
+	if c.Options.HashAlgorithm != "highway" {
+		return fmt.Errorf("saved receives require full-file highway hashes")
+	}
+	for _, file := range c.FilesToTransfer {
+		if file.Size == 0 {
+			continue
+		}
+		filename := path.Join(file.FolderRemote, file.Name)
+		digest, err := c.hashReceiveFile(c.clientContext(), filename, "highway", utils.HashOpenFileCtx)
+		if err != nil {
+			return err
+		}
+		if len(file.Hash) == 0 || !bytes.Equal(digest, file.Hash) {
+			return fmt.Errorf("file integrity check failed for %q", filename)
+		}
+	}
+	return nil
+}
 
 // Croc GUI uses highway hashing, which sends regular files in manifest order.
 // Offsets count previous files once, even when a reconnect revisits a file.
@@ -17,6 +58,7 @@ type guiTransferProgress struct {
 	unit      *guiProgressUnit
 	last      time.Time
 	resumed   int64
+	reused    map[int]int64
 	payload   int64
 	reconnect bool
 	paths     map[[2]netip.Addr]bool
@@ -32,6 +74,7 @@ func (p *guiTransferProgress) begin(files []FileInfo, index int, missing int64) 
 	defer p.mu.Unlock()
 	if p.offsets == nil {
 		p.offsets = make([]int64, len(files))
+		p.reused = make(map[int]int64, len(files))
 		for i := 1; i < len(files); i++ {
 			p.offsets[i] = p.offsets[i-1] + files[i-1].Size
 		}
@@ -41,12 +84,35 @@ func (p *guiTransferProgress) begin(files []FileInfo, index int, missing int64) 
 	offset := p.offsets[index]
 	if p.unit == nil || p.reconnect {
 		p.resumed = offset + done
+	} else if previous, requested := p.reused[index]; requested {
+		p.resumed += min(previous, done) - previous
 	} else {
 		p.resumed += max(0, offset-p.unit.offset-p.unit.size) + done
+	}
+	if previous, requested := p.reused[index]; requested {
+		doneBeforeTransfer := min(previous, done)
+		p.reused[index] = doneBeforeTransfer
+	} else {
+		p.reused[index] = done
 	}
 	p.reconnect = false
 	p.unit = &guiProgressUnit{offset: offset, size: size, done: done}
 	p.emit()
+}
+
+func (p *guiTransferProgress) verified(files []FileInfo) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var total, resumed int64
+	for index, file := range files {
+		total += file.Size
+		if reused, requested := p.reused[index]; requested {
+			resumed += reused
+		} else {
+			resumed += file.Size
+		}
+	}
+	fmt.Fprintf(os.Stdout, "\nCROCGUI_PROGRESS %d %d %d\n", total, resumed, p.payload)
 }
 
 func (p *guiTransferProgress) advance(unit *guiProgressUnit, delta int64) {

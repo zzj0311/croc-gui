@@ -160,4 +160,7 @@ func (m *jobs) recordReceiverPath(j *job, via route, result receiveResult, mappe
 	defer m.mu.Unlock()
 	j.SourceAdapters = addAdapters(j.SourceAdapters, source...)
 	j.DestinationAdapters = addAdapters(j.DestinationAdapters, result.DestinationAdapters...)
+	if result.State == "complete" && result.Resumed != nil && *result.Resumed >= 0 && *result.Resumed <= j.Bytes {
+		j.Resumed = *result.Resumed
+	}
 }

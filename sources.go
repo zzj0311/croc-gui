@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,6 +36,29 @@ type sourcePlan struct {
 	Empty   []string
 	Folders int
 	Bytes   int64
+}
+
+func (p *sourcePlan) sameSnapshot(other *sourcePlan) bool {
+	if p.Bytes != other.Bytes || p.Folders != other.Folders || len(p.Files) != len(other.Files) ||
+		len(p.Empty) != len(other.Empty) {
+		return false
+	}
+	files := make(map[string]sourceFile, len(p.Files))
+	for _, file := range p.Files {
+		files[file.Folder+file.Name] = file
+	}
+	for _, file := range other.Files {
+		expected, ok := files[file.Folder+file.Name]
+		if !ok || expected.Identity != file.Identity || expected.Size != file.Size ||
+			expected.Mode != file.Mode || !expected.Modified.Equal(file.Modified) ||
+			expected.Ref.Volume != file.Ref.Volume || !slices.Equal(expected.Ref.Path, file.Ref.Path) {
+			return false
+		}
+	}
+	a, b := slices.Clone(p.Empty), slices.Clone(other.Empty)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 func (tree fileTree) localRefs(paths []string) ([]fileRef, error) {

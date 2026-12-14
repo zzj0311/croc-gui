@@ -24,22 +24,24 @@ const (
 )
 
 type fetchRequest struct {
-	ID   string    `json:"id"`
-	Refs []fileRef `json:"refs"`
+	ID     string    `json:"id"`
+	Refs   []fileRef `json:"refs"`
+	Resume string    `json:"resume,omitempty"`
 }
 
 type offer struct {
-	ID             string        `json:"id"`
-	Attempt        string        `json:"attempt"`
-	Fetch          string        `json:"fetch,omitempty"`
-	Name           string        `json:"name"`
-	Code           string        `json:"code"`
-	Password       string        `json:"password,omitempty"`
-	Port           int           `json:"port,omitempty"`
-	Bytes          int64         `json:"bytes"`
-	Update         *signedUpdate `json:"update,omitempty"`
-	FellBack       bool          `json:"fellBack,omitempty"`
-	FallbackReason string        `json:"fallbackReason,omitempty"`
+	ID             string          `json:"id"`
+	Attempt        string          `json:"attempt"`
+	Fetch          string          `json:"fetch,omitempty"`
+	Name           string          `json:"name"`
+	Code           string          `json:"code"`
+	Password       string          `json:"password,omitempty"`
+	Port           int             `json:"port,omitempty"`
+	Bytes          int64           `json:"bytes"`
+	Update         *signedUpdate   `json:"update,omitempty"`
+	FellBack       bool            `json:"fellBack,omitempty"`
+	FallbackReason string          `json:"fallbackReason,omitempty"`
+	Resume         *transferResume `json:"resume,omitempty"`
 }
 
 type jobRequest struct {
@@ -52,6 +54,7 @@ type jobRequest struct {
 
 type receiveResult struct {
 	State               string       `json:"state"`
+	Resumed             *int64       `json:"resumed,omitempty"`
 	Message             string       `json:"message,omitempty"`
 	DestinationAdapters []string     `json:"destinationAdapters,omitempty"`
 	ObservedSource      []netip.Addr `json:"observedSource,omitempty"`
@@ -111,7 +114,8 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 			return nil, errors.New("this device has not granted you full read access")
 		}
 		var req fetchRequest
-		if err := json.Unmarshal(body, &req); err != nil || !validHex(req.ID, 32) {
+		if err := json.Unmarshal(body, &req); err != nil || !validHex(req.ID, 32) ||
+			(req.Resume != "" && !validHex(req.Resume, 32)) {
 			return nil, errors.New("invalid fetch request")
 		}
 		if err := validateRefs(req.Refs); err != nil {
@@ -130,12 +134,12 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 			return nil, errors.New("invalid transfer request")
 		}
 		return m.remoteAttempt(s.peer, method, req)
-	case "cancel", "fetch-error":
+	case "cancel", "fetch-error", "fetch-source-changed":
 		var id string
 		if err := json.Unmarshal(body, &id); err != nil || !validHex(id, 32) {
 			return nil, errors.New("invalid transfer request")
 		}
-		m.remoteCancel(s.peer, id, method == "fetch-error")
+		m.remoteCancel(s.peer, id, method)
 		return nil, nil
 	default:
 		return nil, errors.New("unsupported peer operation")
@@ -155,18 +159,35 @@ func (m *jobs) serveFetch(id string, req fetchRequest) error {
 		}
 		return nil
 	}
+	prior, err := m.previousFetchLocked(id, req.Resume, req.Refs)
+	if err != nil {
+		return err
+	}
 	first := req.Refs[0].Path
 	j, err := m.newLocked(id, "serve", selectionName(first[len(first)-1], len(req.Refs)), "preparing")
 	if err != nil {
 		return err
 	}
-	j.refs, j.remoteID = req.Refs, req.ID
+	j.refs, j.remoteID, j.resumeID, j.plan = req.Refs, req.ID, req.Resume, prior
+	if prior != nil {
+		j.Bytes = prior.Bytes
+	}
 	m.remote[key] = j
 	m.startSenderLocked(j)
 	return nil
 }
 
 func (m *jobs) startSenderLocked(j *job) {
+	if err := m.persistJobLocked(j); err != nil {
+		m.finishLocked(j, err, "")
+		if j.sendDone != nil {
+			close(j.sendDone)
+		}
+		if j.Kind == "serve" {
+			go m.reportFetchFailure(j, err)
+		}
+		return
+	}
 	j.running = true
 	m.workerLocked(func() {
 		defer func() {
@@ -183,22 +204,33 @@ func (m *jobs) startSenderLocked(j *job) {
 
 func (m *jobs) sendJob(j *job) {
 	defer os.RemoveAll(j.dir)
-	if j.plan == nil && j.updatePackage == nil {
+	if j.updatePackage == nil {
 		plan, err := m.tree.plan(j.ctx, j.refs)
+		if j.plan != nil && (err != nil || !j.plan.sameSnapshot(plan)) && j.ctx.Err() == nil {
+			err = errSourceChanged
+		}
 		if err != nil {
 			m.finish(j, err, "")
-			m.reportFetchFailure(j)
+			m.reportFetchFailure(j, err)
 			return
 		}
 		m.mu.Lock()
-		j.plan, j.Bytes = plan, plan.Bytes
+		if j.plan == nil {
+			j.plan, j.Bytes = plan, plan.Bytes
+		}
+		err = m.persistJobLocked(j)
 		m.mu.Unlock()
+		if err != nil {
+			m.finish(j, err, "")
+			m.reportFetchFailure(j, err)
+			return
+		}
 	}
 	s := m.links.current(j.Peer, "")
 	if s == nil {
 		err := errors.New("device is offline")
 		m.finish(j, err, "")
-		m.reportFetchFailure(j)
+		m.reportFetchFailure(j, err)
 		return
 	}
 	attempt, err := m.sendAttempt(j, s, false)
@@ -240,14 +272,18 @@ func (m *jobs) sendJob(j *job) {
 		}
 	}
 	if err != nil {
-		m.reportFetchFailure(j)
+		m.reportFetchFailure(j, err)
 		m.notify(j.Peer, "end", jobRequest{ID: j.ID, Attempt: attempt})
 	}
 	m.finish(j, err, "")
 }
 
-func (m *jobs) reportFetchFailure(j *job) {
+func (m *jobs) reportFetchFailure(j *job, err error) {
 	if j.Kind == "serve" {
+		if errors.Is(err, errSourceChanged) && j.resumeID != "" {
+			m.notify(j.Peer, "fetch-source-changed", j.remoteID)
+			return
+		}
 		m.notify(j.Peer, "fetch-error", j.remoteID)
 	}
 }
@@ -264,7 +300,7 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	}
 	ctx, cancel := context.WithCancel(j.ctx)
 	defer cancel()
-	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes, FellBack: fellBack}
+	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes, FellBack: fellBack, Resume: j.resumeOffer()}
 	if fellBack {
 		m.mu.Lock()
 		req.FallbackReason = j.FallbackReason
@@ -400,7 +436,8 @@ func (m *jobs) reportSourcePath(j *job, attempt string) {
 func (m *jobs) receiveOffer(s *session, req offer) error {
 	if !validHex(req.ID, 32) || !validHex(req.Attempt, 32) || !validCode(req.Code) ||
 		req.Name == "" || len(req.Name) > 1200 || req.Bytes < 0 ||
-		(req.Fetch != "" && !validHex(req.Fetch, 32)) {
+		(req.Fetch != "" && !validHex(req.Fetch, 32)) ||
+		(req.Resume != nil && (!req.Resume.valid() || req.Update != nil)) {
 		return errors.New("invalid file offer")
 	}
 	var pkg *peerUpdatePackage
@@ -467,6 +504,9 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 				(j.remoteID != "" && j.remoteID != req.ID) {
 				return errors.New("fetch is no longer pending")
 			}
+			if req.Resume != nil && (req.Resume.ID != j.continuation() || req.Resume.Controller != "") {
+				return errors.New("the offered selection does not match this fetch")
+			}
 		} else {
 			var err error
 			j, err = m.newLocked(s.peer, "receive", req.Name, "connecting")
@@ -485,6 +525,9 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	if (j.Kind != "receive" && j.Kind != "fetch") || j.ctx.Err() != nil {
 		return errors.New("transfer is no longer pending")
 	}
+	if j.Kind == "fetch" && req.Resume != nil && (req.Resume.ID != j.continuation() || req.Resume.Controller != "") {
+		return errors.New("the offered selection does not match this fetch")
+	}
 	if j.attempt != nil {
 		if j.attempt.id == req.Attempt {
 			return nil
@@ -497,11 +540,16 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	fellBack := s.route == relayRoute && (req.FellBack || j.Route == directRoute)
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
+	if req.Resume != nil {
+		j.resumeID = req.Resume.ID
+		j.receiveKey = stageKey(j.Peer, req.Resume.ID)
+	}
 	j.Transferred, j.Resumed = nil, 0
 	j.transferPath, j.meter = transferPath{FellBack: fellBack}, payloadMeter{}
 	if fellBack && len(req.FallbackReason) <= 160 {
 		j.FallbackReason = req.FallbackReason
 	}
+	_ = m.persistJobLocked(j)
 	destination := m.store.snapshot().ReceiveDir
 	if pkg != nil {
 		destination = j.dir
@@ -548,6 +596,7 @@ func (m *jobs) runReceive(j *job, a *receiveAttempt, via route, cfg relayConfig,
 	switch {
 	case err == nil:
 		a.result.State = "complete"
+		a.result.Resumed = new(j.Resumed)
 		m.finishLocked(j, nil, path)
 	case a.ctx.Err() != nil:
 		a.result.State = "cancelled"
@@ -575,29 +624,51 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	if err := os.MkdirAll(destination, 0700); err != nil {
 		return "", errors.New("the receive folder is unavailable")
 	}
-	dir, err := os.MkdirTemp(destination, incomingPrefix)
-	if err != nil {
-		return "", errors.New("unable to create a temporary receive folder")
-	}
-	record := ""
-	defer func() {
-		if err := os.RemoveAll(dir); err == nil && record != "" {
-			_ = os.Remove(record)
+	var dir string
+	var saved *retainedReceive
+	var reused, discard bool
+	if req.Resume != nil {
+		var err error
+		saved, reused, err = m.claimReceive(j, req, destination)
+		if err != nil {
+			return "", err
 		}
-	}()
-	if err := makePrivateDir(dir); err != nil {
-		return "", errors.New("unable to protect the temporary receive folder")
-	}
-	record, err = recordIncoming(m.work, dir, randomID())
-	if err != nil {
-		return "", errors.New("unable to track the temporary receive folder")
+		if saved.Complete {
+			return saved.Published, nil
+		}
+		defer func() { m.releaseReceive(saved, discard) }()
+		dir = saved.Directory
+	} else {
+		var err error
+		dir, err = os.MkdirTemp(destination, incomingPrefix)
+		if err != nil {
+			return "", errors.New("unable to create a temporary receive folder")
+		}
+		record := ""
+		defer func() {
+			if err := os.RemoveAll(dir); err == nil && record != "" {
+				_ = os.Remove(record)
+			}
+		}()
+		if err = makePrivateDir(dir); err != nil {
+			return "", errors.New("unable to protect the temporary receive folder")
+		}
+		record, err = recordIncoming(m.work, dir, randomID())
+		if err != nil {
+			return "", errors.New("unable to track the temporary receive folder")
+		}
+		if err = os.Mkdir(filepath.Join(dir, "inbox"), 0700); err != nil {
+			return "", errors.New("unable to create the temporary receive folder")
+		}
 	}
 	inbox := filepath.Join(dir, "inbox")
-	if err := os.Mkdir(inbox, 0700); err != nil {
-		return "", errors.New("unable to create the temporary receive folder")
+	if info, err := os.Lstat(inbox); err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return "", errors.New("the private receive folder is unavailable")
 	}
+	work := filepath.Join(j.dir, a.id)
+	defer os.RemoveAll(work)
 	p, err := startCroc(a.ctx, crocSpec{
-		Binary: m.binary, Work: filepath.Join(dir, "croc"), Code: req.Code,
+		Binary: m.binary, Work: work, Code: req.Code, VerifyResume: reused,
 		Route: via, Relay: cfg, Endpoint: endpoint, Output: inbox,
 		Progress:  func(p crocProgress) { m.transferProgress(j, via, p) },
 		Path:      func(path crocPath) { m.receiverPath(j, a, via, path) },
@@ -608,10 +679,12 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	}
 	<-p.done
 	if p.err != nil {
+		discard = errors.Is(p.err, errInvalidRetainedPayload)
 		return "", p.err
 	}
 	payload := filepath.Join(inbox, "payload")
 	if err := validatePayload(payload, req.Bytes); err != nil {
+		discard = true
 		return "", err
 	}
 	if j.updatePackage != nil {
@@ -629,10 +702,26 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	}
 	name := time.Now().Format("2006-01-02 150405") + " - " + j.ID[:8]
 	published := filepath.Join(destination, name)
+	if saved != nil {
+		if saved.Published == "" {
+			saved.Published = published
+			if err := writePrivateJSON(m.stageRecordPath(j.receiveKey), saved); err != nil {
+				saved.Published = ""
+				return "", errors.New("unable to record the destination before publishing")
+			}
+		}
+		published = saved.Published
+	}
 	if err := publishPayload(payload, published); err != nil {
 		return "", errors.New("unable to publish files in the receive folder")
 	}
 	// Publication and the successful state share the lock with cancellation.
+	if saved != nil {
+		saved.Complete = true
+		_ = writePrivateJSON(m.stageRecordPath(j.receiveKey), saved)
+		// Keep the completion receipt for retries after a lost acknowledgement.
+		_ = removeOwnedReceive(saved)
+	}
 	m.finishLocked(j, nil, published)
 	return published, nil
 }
@@ -710,7 +799,7 @@ func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, 
 	return result, nil
 }
 
-func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {
+func (m *jobs) remoteCancel(peerID, id, method string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.items[id]
@@ -720,10 +809,12 @@ func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {
 	if j == nil || j.Kind == "copy" || terminal(j.State) {
 		return
 	}
-	if fetchError {
+	if method != "cancel" {
 		if j.Kind == "fetch" && j.ID == id {
 			err := fmt.Errorf("the source could not prepare or transfer the selection")
-			if j.FallbackReason == directPayloadIssue {
+			if method == "fetch-source-changed" {
+				err = errSourceChanged
+			} else if j.FallbackReason == directPayloadIssue {
 				err = errors.New("the source's direct file-data TCP ports were unreachable")
 			}
 			m.finishLocked(j, err, "")

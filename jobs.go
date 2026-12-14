@@ -57,6 +57,10 @@ type job struct {
 	copyCancel    bool
 	updatePackage *peerUpdatePackage
 	sendDone      chan struct{}
+	resumeID      string
+	copyID        string
+	receiveKey    string
+	persisted     time.Time
 }
 
 type remoteKey struct{ peer, id string }
@@ -73,19 +77,25 @@ type jobs struct {
 	supervised    bool
 	serviceUpdate string
 
-	mu      sync.Mutex
-	tasks   sync.WaitGroup
-	items   map[string]*job
-	remote  map[remoteKey]*job
-	copies  map[remoteKey]copyRecord
-	closing bool
+	mu          sync.Mutex
+	tasks       sync.WaitGroup
+	items       map[string]*job
+	remote      map[remoteKey]*job
+	copies      map[remoteKey]copyRecord
+	savedStages map[string]*retainedReceive
+	closing     bool
 }
 
 func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 	m := &jobs{
 		ctx: ctx, store: s, tree: fileTree{stateDir: s.dir}, binary: binary, work: work,
 		items: make(map[string]*job), remote: make(map[remoteKey]*job), copies: make(map[remoteKey]copyRecord),
+		savedStages: make(map[string]*retainedReceive),
 	}
+	m.restoreReceives()
+	_, _ = m.cleanRetained(time.Now(), false)
+	pruneUpdateDownloads(s.dir, time.Now())
+	m.restoreJobs(time.Now())
 	go m.reap()
 	return m
 }
@@ -137,8 +147,8 @@ func (m *jobs) views() []jobView {
 			view.Destination = ""
 		}
 		if j.Kind != "copy" {
-			view.Retry = (j.State == "failed" || j.State == "cancelled") &&
-				((j.Kind == "send" && j.requestedBy == "" && j.plan != nil && !j.running && j.Message != errSourceChanged.Error()) || j.Kind == "fetch")
+			view.Retry = (j.State == "failed" || j.State == "cancelled") && j.Message != errSourceChanged.Error() &&
+				((j.Kind == "send" && j.requestedBy == "" && j.plan != nil && !j.running) || j.Kind == "fetch")
 		}
 		result = append(result, view)
 	}
@@ -170,6 +180,9 @@ func (m *jobs) transferProgress(j *job, via route, progress crocProgress) {
 	}
 	j.updated = time.Now()
 	j.meter.observe(j.updated, progress.payload)
+	if j.updated.Sub(j.persisted) > 30*time.Minute {
+		_ = m.persistJobLocked(j)
+	}
 }
 
 func (m *jobs) finishLocked(j *job, err error, destination string) {
@@ -186,6 +199,7 @@ func (m *jobs) finishLocked(j *job, err error, destination string) {
 	}
 	j.finished = time.Now()
 	j.cancel()
+	_ = m.persistJobLocked(j)
 }
 
 func (m *jobs) finish(j *job, err error, destination string) {
@@ -216,12 +230,25 @@ func (m *jobs) reap() {
 		case <-m.ctx.Done():
 			return
 		case now := <-ticker.C:
+			_, _ = m.cleanRetained(now, false)
+			pruneUpdateDownloads(m.store.dir, now)
 			var dirs []string
 			m.mu.Lock()
+			for key, saved := range m.savedStages {
+				if saved.active && now.Sub(saved.Updated) > 30*time.Minute {
+					saved.Updated = now
+					_ = writePrivateJSON(m.stageRecordPath(key), saved)
+				}
+			}
 			for id, j := range m.items {
-				if terminal(j.State) && now.Sub(j.finished) > jobLifetime &&
+				retention := jobLifetime
+				if j.updatePackage == nil && (j.State == "failed" || j.State == "cancelled" || j.Kind == "serve" || j.requestedBy != "") {
+					retention = savedPartialLifetime
+				}
+				if terminal(j.State) && now.Sub(j.finished) > retention &&
 					!j.running && (j.attempt == nil || j.attempt.finished()) {
 					delete(m.items, id)
+					_ = os.Remove(filepath.Join(m.jobRecordDir(), id+".json"))
 					for key, item := range m.remote {
 						if item == j {
 							delete(m.remote, key)
@@ -284,6 +311,7 @@ func (m *jobs) cancelLocal(id string) error {
 		j.copyCancel = true
 		j.State = "cancelling"
 		j.Message = "Waiting for the source to confirm cancellation"
+		_ = m.persistJobLocked(j)
 		m.mu.Unlock()
 		return nil
 	}
@@ -310,17 +338,26 @@ func (m *jobs) retry(id string) (jobView, error) {
 	if old == nil || (old.State != "failed" && old.State != "cancelled") {
 		return jobView{}, errors.New("this transfer is unavailable for retry")
 	}
+	if old.Message == errSourceChanged.Error() {
+		return jobView{}, errSourceChanged
+	}
+	for _, j := range m.items {
+		if j != old && j.Kind == old.Kind && j.Peer == old.Peer && j.continuation() == old.continuation() &&
+			(!terminal(j.State) || j.running || j.attempt != nil && !j.attempt.finished()) {
+			return j.jobView, nil
+		}
+	}
 	switch {
 	case old.Kind == "copy" && old.Retry:
 		return m.retryCopyLocked(old)
 	case old.Kind == "fetch":
-		return m.startFetchLocked(old.Peer, old.refs)
-	case old.Kind == "send" && old.requestedBy == "" && old.plan != nil && !old.running && old.Message != errSourceChanged.Error():
+		return m.startFetchLocked(old.Peer, old.refs, old.continuation())
+	case old.Kind == "send" && old.requestedBy == "" && old.plan != nil && !old.running:
 		j, err := m.newLocked(old.Peer, "send", old.Name, "connecting")
 		if err != nil {
 			return jobView{}, err
 		}
-		j.Bytes, j.plan = old.Bytes, old.plan
+		j.Bytes, j.plan, j.refs, j.resumeID = old.Bytes, old.plan, old.refs, old.continuation()
 		m.startSenderLocked(j)
 		return j.jobView, nil
 	default:
@@ -379,19 +416,25 @@ func (m *jobs) fetch(id string, refs []fileRef) (jobView, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startFetchLocked(id, refs)
+	return m.startFetchLocked(id, refs, "")
 }
 
-func (m *jobs) startFetchLocked(id string, refs []fileRef) (jobView, error) {
+func (m *jobs) startFetchLocked(id string, refs []fileRef, resumeID string) (jobView, error) {
 	j, err := m.newLocked(id, "fetch", selectionName(refs[0].Path[len(refs[0].Path)-1], len(refs)), "waiting")
 	if err != nil {
 		return jobView{}, err
 	}
 	j.refs = slices.Clone(refs)
+	j.resumeID = resumeID
+	if err := m.persistJobLocked(j); err != nil {
+		delete(m.items, j.ID)
+		j.cancel()
+		return jobView{}, err
+	}
 	m.workerLocked(func() {
 		ctx, cancel := context.WithTimeout(j.ctx, 10*time.Second)
 		defer cancel()
-		if err := m.links.call(ctx, j.Peer, "fetch", fetchRequest{j.ID, j.refs}, nil); err != nil {
+		if err := m.links.call(ctx, j.Peer, "fetch", fetchRequest{ID: j.ID, Refs: j.refs, Resume: j.continuation()}, nil); err != nil {
 			m.finish(j, err, "")
 		}
 	})

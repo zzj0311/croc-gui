@@ -50,7 +50,10 @@ async function api(path, method = "GET", value) {
   if (type.includes("application/json")) {
     const result = await response.json();
     if (response.ok) return result;
-    throw new Error(result.error || "Request failed");
+    const error = new Error(result.error || "Request failed");
+    error.status = response.status;
+    error.latest = result.latest;
+    throw error;
   }
   throw new Error((await response.text()).trim() || "Request failed");
 }
@@ -197,6 +200,8 @@ async function refreshState() {
   const data = await api("state");
   if (JSON.stringify(previous) === JSON.stringify(data)) return;
   state.data = data;
+  updatePartialButton();
+  renderUpdateDownloads();
   const pending = (data.pairing || []).filter((request) => request.incoming && request.status === "pending").length;
   byId("pair-open").textContent = pending ? "Pair device (" + pending + ")" : "Pair device";
   if (JSON.stringify(previous?.pairing) !== JSON.stringify(data.pairing)) renderPairRequests();
@@ -429,6 +434,29 @@ function renderTransfers() {
   }
   queue.replaceChildren(fragment);
 }
+
+function updatePartialButton() {
+  const count = state.data?.savedPartials || 0;
+  const control = byId("clear-partials");
+  control.hidden = count === 0;
+  control.textContent = "Clear saved partials (" + count + ")";
+}
+
+byId("clear-partials").addEventListener("click", async (event) => {
+  const count = state.data?.savedPartials || 0;
+  if (!count || !window.confirm("Delete " + count + " inactive partial transfer" + (count === 1 ? "" : "s") + " from this device?")) return;
+  const control = event.currentTarget;
+  control.disabled = true;
+  try {
+    const result = await post("transfers/clear-partials", {});
+    tell("Removed " + result.removed + " saved partial transfer" + (result.removed === 1 ? "." : "s."));
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    await refreshState().catch(() => {});
+    control.disabled = false;
+  }
+});
 
 function jobButton(job, label, action) {
   return button(label, "button secondary", async (event) => {
@@ -701,12 +729,16 @@ async function openPeerUpdate() {
     const info = await api(request.path);
     if (peerUpdate !== request) return;
     request.peerDelivery = Boolean(info.platform);
+    request.platform = info.platform;
+    request.installed = info.installed;
+    request.allowed = info.allowed;
     byId("peer-update-version").textContent = request.name + " · " + info.installed;
     message.textContent = !info.allowed
       ? "On the receiving device, select this computer and turn on Allow remote updates under Manage access."
       : request.peerDelivery ? "This computer will send the verified release and the device will restart."
       : "The device will check GitHub and restart if an update is available.";
     install.hidden = !info.allowed;
+    renderUpdateDownloads();
   } catch (error) {
     if (peerUpdate === request) message.textContent = error.message;
   }
@@ -718,12 +750,14 @@ async function installPeerUpdate(event) {
   const dialog = byId("peer-update-dialog");
   const message = byId("peer-update-message");
   install.disabled = true;
+  request.running = true;
   message.textContent = request.peerDelivery ? "Preparing and sending the verified release…"
     : "Waiting for the device to check and download the release…";
   try {
-    const result = await post(request.path);
+    const result = await post(request.path, {version: request.version || ""});
     if (peerUpdate !== request) return;
     install.hidden = true;
+    request.allowed = false;
     if (!result.available) {
       message.textContent = "The device is up to date on " + result.installed + ".";
       return;
@@ -743,9 +777,16 @@ async function installPeerUpdate(event) {
     }
     if (peerUpdate === request) message.textContent = "Update started. Open this dialog again after the device reconnects.";
   } catch (error) {
-    if (peerUpdate === request) message.textContent = error.message;
+    if (peerUpdate === request) {
+      message.textContent = error.message;
+      if (error.status === 409) request.version = error.latest;
+    }
   } finally {
-    if (peerUpdate === request) install.disabled = false;
+    request.running = false;
+    if (peerUpdate === request) {
+      install.disabled = false;
+      renderUpdateDownloads();
+    }
   }
 }
 
@@ -776,9 +817,11 @@ function openSettings() {
   byId("clear-github-token-row").hidden = !config.hasGitHubToken;
   byId("clear-github-token").checked = false;
   byId("install-update").hidden = true;
+  latestUpdate = null;
   byId("update-message").textContent = config.updateNotice || "";
   byId("settings-message").textContent = "";
   byId("settings-dialog").showModal();
+  renderUpdateDownloads();
 }
 
 async function saveSettings(test) {
@@ -815,26 +858,79 @@ function settingsInput() {
 }
 
 let latestUpdate;
+let checkingUpdate = false;
+let installingUpdate = false;
+
+function compareVersions(a, b) {
+  const left = (a || "").slice(1).split(".").map(Number);
+  const right = (b || "").slice(1).split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (left[i] !== right[i]) return (left[i] || 0) - (right[i] || 0);
+  }
+  return 0;
+}
+
+function updateDownload(platform, installed, preferred) {
+  return (state.data?.updateDownloads || []).filter((item) => item.platform === platform &&
+    compareVersions(item.version, installed) > 0 && (!preferred || item.version === preferred))
+    .sort((a, b) => compareVersions(b.version, a.version))[0];
+}
+
+function renderDownloadProgress(element, item) {
+  element.hidden = !item;
+  if (!item) return;
+  const label = {downloading: "Downloading", verifying: "Verifying", retrying: "Retrying", saved: "Saved"}[item.state];
+  element.textContent = label + " " + item.version + " · " + byteText(item.bytes) + " / " + byteText(item.total) +
+    (item.retryAt ? " · Retry after " + new Date(item.retryAt).toLocaleTimeString() : "");
+}
+
+function renderUpdateDownloads() {
+  const config = state.data?.config;
+  if (!config) return;
+  const local = updateDownload(config.updatePlatform, config.version, latestUpdate?.latest);
+  renderDownloadProgress(byId("update-progress"), local);
+  const localButton = byId("install-update");
+  if (local && local.state === "saved" && !checkingUpdate && !installingUpdate && byId("settings-dialog").open) {
+    latestUpdate = {available: true, latest: local.version};
+    localButton.textContent = local.bytes === local.total ? "Install and restart" : local.bytes ? "Resume download" : "Retry download";
+    localButton.hidden = false;
+  }
+  const peer = peerUpdate;
+  const download = peer?.allowed && peer.peerDelivery
+    ? updateDownload(peer.platform, peer.installed, peer.version) : null;
+  renderDownloadProgress(byId("peer-update-progress"), download);
+  if (peer?.allowed && !peer.running) {
+    peer.version ||= download?.version;
+    byId("peer-update-install").textContent = download?.state === "saved" && download.bytes < download.total
+      ? (download.bytes ? "Resume download" : "Retry download") : "Install latest and restart";
+  }
+}
+
 byId("check-update").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const message = byId("update-message");
   byId("install-update").hidden = true;
   button.disabled = true;
+  checkingUpdate = true;
   try {
     await post("settings", settingsInput());
     message.textContent = "Checking GitHub Releases…";
     latestUpdate = await api("update");
     message.textContent = latestUpdate.available ? latestUpdate.latest + " is available." : "Croc GUI is up to date.";
     byId("install-update").hidden = !latestUpdate.available;
+    byId("install-update").textContent = "Install and restart";
   } catch (error) {
     message.textContent = error.message;
   } finally {
+    checkingUpdate = false;
+    renderUpdateDownloads();
     button.disabled = false;
   }
 });
 byId("install-update").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
+  installingUpdate = true;
   byId("update-message").textContent = "Downloading and verifying the update…";
   try {
     await post("update/install", {version: latestUpdate.latest});
@@ -842,6 +938,8 @@ byId("install-update").addEventListener("click", async (event) => {
   } catch (error) {
     byId("update-message").textContent = error.message;
     button.disabled = false;
+    installingUpdate = false;
+    renderUpdateDownloads();
   }
 });
 

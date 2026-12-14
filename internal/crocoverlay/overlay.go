@@ -23,7 +23,7 @@ func Write(module, dir string) (string, error) {
 			go c.broadcastOnLocalNetwork(false)
 			go c.broadcastOnLocalNetwork(true)
 		}`},
-			{"type Client struct {", "type Client struct {\n\tguiProgress *guiTransferProgress"},
+			{"type Client struct {", "type Client struct {\n\tguiProgress *guiTransferProgress\n\tguiResumeVerified bool"},
 			{"\tc = new(Client)", `	c = new(Client)
 	if os.Getenv("CROC_GUI_PROGRESS") == "1" {
 		c.guiProgress = new(guiTransferProgress)
@@ -36,6 +36,23 @@ func Write(module, dir string) (string, error) {
 		c.guiProgress.begin(c.FilesToTransfer, c.FilesToTransferCurrentNum, byteToDo)
 	}
 	if byteToDo > 0 {`},
+			{"func (c *Client) recipientGetFileReady(finished bool) (err error) {\n\tif finished {", `func (c *Client) recipientGetFileReady(finished bool) (err error) {
+	if finished {
+		if err := c.guiVerifyResume(); err != nil {
+			_ = message.Send(c.connection(0), c.Key, message.Message{Type: message.TypeError, Message: "saved bytes did not match the source"})
+			return err
+		}`},
+			{"\tif err == nil {\n\t\tif c.numberOfTransferredFiles+len(c.EmptyFoldersToTransfer) == 0 {", `	if err == nil {
+		if err = c.guiVerifyResume(); err != nil {
+			return err
+		}
+		if c.guiResumeVerified {
+			if c.guiProgress != nil {
+				c.guiProgress.verified(c.FilesToTransfer)
+			}
+			fmt.Fprintln(os.Stdout, "\nCROCGUI_RESUME_VERIFIED")
+		}
+		if c.numberOfTransferredFiles+len(c.EmptyFoldersToTransfer) == 0 {`},
 			{"\tvar decompressedBuffer []byte\n\tfor {", "\tvar decompressedBuffer []byte\n\tvar guiPathReported bool\n\tfor {"},
 			{"\t\tc.TotalSent += int64(len(data[8:]))", `		if p := c.guiProgress; p != nil {
 			if !guiPathReported {
