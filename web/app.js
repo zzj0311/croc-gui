@@ -99,7 +99,9 @@ function controlText(peer) {
 function payloadPathText(job, source, destination) {
   if (!job.route) return terminal.has(job.state) ? "Payload path unavailable" : "Payload path pending";
   const adapters = (names) => names?.length ? names.join(", ") : "Adapter unknown";
-  const route = routes[job.route] + (job.fellBack ? " (fallback)" : "");
+  const labels = {"direct-tcp": "Direct TCP", p2p: "P2P UDP", derp: "DERP", "croc-relay": "Croc relay", negotiating: "Negotiating P2P"};
+  const route = (labels[job.payloadTransport] || (job.route === "direct" ? labels["direct-tcp"] : labels["croc-relay"])) +
+    (job.fellBack ? " (fallback)" : "");
   return "Payload · " + route + " · " + source + ": " + adapters(job.sourceAdapters) +
     " · " + destination + ": " + adapters(job.destinationAdapters);
 }
@@ -155,6 +157,7 @@ function renderHeader() {
     : !peer.paired ? "Exchange invites to connect to this device."
     : peer.status === "offline" ? "This paired device is currently offline."
     : "Send files or browse the device’s volumes.";
+  if (peer?.directIssue) byId("subtitle").textContent += " " + peer.directIssue + ".";
   byId("route").hidden = !peer;
   if (peer) {
     byId("route").dataset.route = peer.status;
@@ -194,6 +197,9 @@ async function refreshState() {
   const data = await api("state");
   if (JSON.stringify(previous) === JSON.stringify(data)) return;
   state.data = data;
+  const pending = (data.pairing || []).filter((request) => request.incoming && request.status === "pending").length;
+  byId("pair-open").textContent = pending ? "Pair device (" + pending + ")" : "Pair device";
+  if (JSON.stringify(previous?.pairing) !== JSON.stringify(data.pairing)) renderPairRequests();
   if (!selectedPeer()) {
     state.peer = data.devices.find(online)?.id || data.devices[0]?.id || null;
     state.volume = null;
@@ -401,6 +407,7 @@ function renderTransfers() {
     const sourceEndpoint = job.kind === "copy" ? peer : receiver ? "Peer" : "This PC";
     const destEndpoint = job.kind === "copy" ? destination : receiver ? "This PC" : "Peer";
     label.append(node("small", "payload-path", payloadPathText(job, sourceEndpoint, destEndpoint)));
+    if (job.fallbackReason) label.append(node("small", "", job.fallbackReason));
     if (!terminal.has(job.state)) {
       const progress = node("progress");
       progress.max = 100;
@@ -521,6 +528,15 @@ async function openPair() {
   byId("pair-permissions").hidden = true;
   byId("pair-error").textContent = "";
   byId("review-invite").textContent = "Review invite";
+  const peer = selectedPeer();
+  byId("pair-address").value = "";
+  byId("pair-request").textContent = peer?.status === "nearby" ? "Send pairing request to " + peer.name : "Send pairing request";
+  byId("pair-code-row").hidden = true;
+  byId("pair-code").value = "";
+  byId("join-pair-code").value = "";
+  byId("pairing-message").textContent = "";
+  byId("legacy-pair").open = false;
+  renderPairRequests();
   dialog.showModal();
   try {
     byId("my-invite").value = (await api("invite")).invite;
@@ -568,6 +584,9 @@ function openAccess() {
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
   byId("access-update").checked = peer.update;
+  byId("direct-address").value = peer.directAddress || "";
+  byId("direct-issue").textContent = peer.directIssue || "";
+  byId("add-my-peers").hidden = state.data.devices.filter((entry) => entry.paired).length < 2;
   byId("access-error").textContent = "";
   byId("access-dialog").showModal();
 }
@@ -577,11 +596,90 @@ async function saveAccess(remove) {
   try {
     await post("peer/" + state.accessPeer, {
       read: byId("access-read").checked, update: byId("access-update").checked, remove,
+      directAddress: byId("direct-address").value,
     });
     byId("access-dialog").close();
     await refreshState();
   } catch (error) {
     byId("access-error").textContent = error.message;
+  }
+}
+
+function renderPairRequests() {
+  const list = byId("pairing-requests");
+  const rows = state.data?.pairing || [];
+  list.replaceChildren();
+  for (const request of rows) {
+    const row = node("div", "notice");
+    row.append(node("strong", "", request.name), node("small", "", " · " + request.status));
+    if (request.code) row.append(node("p", "", "Compare this code on both screens. " + request.code));
+    if (request.incoming && request.status === "pending") {
+      const read = node("input");
+      const update = node("input");
+      const actions = node("div", "dialog-actions");
+      for (const [input, text] of [[read, "Full read access"], [update, "Allow remote updates"]]) {
+        input.type = "checkbox";
+        input.checked = true;
+        const label = node("label", "check");
+        label.append(input, document.createTextNode(text));
+        row.append(label);
+      }
+      actions.append(
+        button("Decline", "button secondary", () => pairingAction("decline", {id: request.id})),
+        button("Accept", "button primary", () => pairingAction("accept", {id: request.id, read: read.checked, update: update.checked})),
+      );
+      row.append(actions);
+    }
+    list.append(row);
+  }
+}
+
+async function pairingAction(action, params) {
+  const message = byId("pairing-message");
+  message.textContent = "";
+  try {
+    const result = await post("pairing/" + action, params);
+    if (result?.code) {
+      byId("pair-code").value = result.code;
+      byId("pair-code-row").hidden = false;
+    }
+    await refreshState();
+    return true;
+  } catch (error) {
+    message.textContent = error.message;
+    return false;
+  }
+}
+
+function openEnrollment() {
+  const newcomer = state.data.devices.find((peer) => peer.id === state.accessPeer);
+  if (!newcomer) return;
+  byId("enroll-device").textContent = "Introduce " + newcomer.name + " to these paired devices.";
+  byId("enroll-message").textContent = "";
+  const list = byId("enroll-peers");
+  list.replaceChildren();
+  for (const device of state.data.devices.filter((peer) => peer.paired && peer.id !== newcomer.id)) {
+    const label = node("label", "check");
+    const input = node("input");
+    input.type = "checkbox";
+    input.value = device.id;
+    input.checked = true;
+    label.append(input, document.createTextNode(device.name));
+    list.append(label);
+  }
+  byId("access-dialog").close();
+  byId("enroll-dialog").showModal();
+}
+
+async function sendEnrollment() {
+  const peers = Array.from(byId("enroll-peers").querySelectorAll("input:checked"), (input) => input.value);
+  try {
+    await post("pairing/introduce", {id: state.accessPeer, peers});
+    byId("enroll-dialog").close();
+    await refreshState();
+    await openPair();
+  } catch (error) {
+    byId("enroll-message").textContent = error.message;
   }
 }
 
@@ -662,6 +760,16 @@ function openSettings() {
   byId("clear-password-row").hidden = !config.hasRelayPassword;
   byId("clear-password").checked = false;
   byId("auto-start").checked = config.autoStart;
+  byId("desktop-start-row").hidden = !!config.headlessLinux;
+  byId("headless-service").hidden = !config.headlessLinux;
+  if (config.headlessLinux) {
+    const status = byId("headless-service-status");
+    status.textContent = "Checking service…";
+    api("headless-service").then((info) => {
+      status.textContent = "Service " + info.status + " · " + info.enabled + " · linger " + info.linger;
+    }).catch((error) => { status.textContent = error.message; });
+  }
+  byId("pairing-mode").value = config.askPairing ? "ask" : "automatic";
   byId("app-version").textContent = config.version;
   byId("github-token").value = "";
   byId("github-token").placeholder = config.hasGitHubToken ? "Saved token" : "Repository Contents read token";
@@ -701,6 +809,7 @@ function settingsInput() {
     name: byId("device-name").value, receiveDir: byId("receive-dir").value,
     relayAddress: byId("relay-address").value, relayPassword: byId("relay-password").value,
     clearPassword: byId("clear-password").checked, autoStart: byId("auto-start").checked,
+    askPairing: byId("pairing-mode").value === "ask",
     githubToken: byId("github-token").value, clearGitHubToken: byId("clear-github-token").checked,
   };
 }
@@ -767,6 +876,20 @@ byId("copy-invite").addEventListener("click", async () => {
   }
 });
 byId("access-open").addEventListener("click", openAccess);
+byId("add-my-peers").addEventListener("click", openEnrollment);
+byId("enroll-save").addEventListener("click", sendEnrollment);
+byId("pair-request").addEventListener("click", () => {
+  const peer = selectedPeer();
+  const address = byId("pair-address").value.trim();
+  pairingAction("request", {id: !address && peer?.status === "nearby" ? peer.id : "", address});
+});
+byId("make-pair-code").addEventListener("click", () => pairingAction("code", {}));
+byId("join-pair").addEventListener("click", () => pairingAction("join", {code: byId("join-pair-code").value}));
+byId("copy-pair-code").addEventListener("click", async () => {
+  const field = byId("pair-code");
+  try { await navigator.clipboard.writeText(field.value); tell("Pairing code copied"); }
+  catch { field.select(); tell("Copy the selected pairing code"); }
+});
 byId("copy-files").addEventListener("click", openCopy);
 byId("copy-confirm").addEventListener("click", confirmCopy);
 byId("copy-target").addEventListener("change", (event) => { byId("copy-confirm").disabled = !event.target.value; });

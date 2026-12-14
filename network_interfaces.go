@@ -27,6 +27,9 @@ func lanInterfaces() []lanInterface {
 		if adapter.Flags&net.FlagUp == 0 || adapter.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		if containerInterface(adapter.Name) {
+			continue
+		}
 		addrs, _ := adapter.Addrs()
 		link := lanInterface{Interface: adapter, tunnel: tunnelInterface(adapter)}
 		for _, address := range addrs {
@@ -39,6 +42,16 @@ func lanInterfaces() []lanInterface {
 		}
 	}
 	return result
+}
+
+func containerInterface(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"docker", "br-", "veth", "incusbr", "lxdbr", "cni", "virbr", "podman"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func tunnelInterface(adapter net.Interface) bool {

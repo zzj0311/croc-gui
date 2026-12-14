@@ -5,8 +5,10 @@ Croc GUI sends and fetches files on Windows, Linux, and macOS. It opens a deskto
 ## Install and pair
 
 1. Extract the archive for your OS and architecture. Keep the bundled executables together. Open **crocgui.exe** on Windows, **Croc GUI.app** on macOS, or **crocgui** on Linux. On Linux, the tray needs a desktop with StatusNotifierItem support. The dashboard also has a Quit button under **Settings**.
-2. Open **Pair device** on both computers. Exchange invites, review each device’s name and fingerprint, and approve it on each computer. **Full read access** and **Allow remote updates** are checked for new pairings. You can turn either off before approval or later in **Manage access**. Nearby devices appear on the same LAN, and the invite exchange also works remotely.
-3. To use the existing relay across networks, enter the same relay address and password on both devices in **Settings**. Select **Test relay** to check the control port, data ports, and a small file transfer. Croc GUI automatically prefers LAN when both devices are reachable directly.
+2. Select a nearby computer and use **Pair device → Send pairing request**. On the receiving computer, compare the short code on both screens and accept the request. Across networks, create a **One-time code** on one device and enter it on the other. Select **Pair with an older Croc GUI** to use the earlier two-way invite workflow.
+3. Enter the same relay address and password on both devices in **Settings**. **Test relay** checks the control port, data ports, and a small file transfer. Croc GUI prefers direct TCP and can exchange direct addresses over the authenticated relay. Set a fixed port with `--peer-listen :PORT` and enter the address in **Manage access** to reach a peer without LAN discovery.
+
+In **Manage access → Add my peers**, select the paired devices to introduce to a new computer. Automatic pairing accepts a fresh one-time code or an introduction from any paired device. Set **Settings → Pairing requests → Ask every time** to require approval. An introduced device can receive only the read and update permissions the receiving computer has granted to the introducer, and existing permissions are preserved.
 
 Drop files or folders onto a paired device in the dashboard, or use the native file and folder pickers. Click the tray icon to open **Quick Drop**, a borderless popup that stays open while you switch to your file manager. Select an online peer and drop files in either order. The transfer starts as soon as both are set. Click the tray icon again, use the close button, or press Escape to dismiss the popup.
 
@@ -19,6 +21,19 @@ The transfer queue shows the bytes processed out of the total payload size. **Re
 To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
 
 LAN discovery uses mDNS on the local segment. Direct connections require inbound TCP access to the companion and to the bundled croc sender on that network. If those connections are blocked and both devices can reach the configured relay, Croc GUI uses the relay instead. Use the private-network firewall rules for the two executables on Windows.
+
+Transfer history shows the payload path separately from the device badge. Above croc’s native transfer-size threshold, a relay-backed job can move its file data over direct UDP using Tailcat. It can use a public DERP relay while negotiating or when a direct UDP path is unavailable. Failed setup and older clients use the existing croc relay.
+
+### Headless Linux startup
+
+Extract the package into a permanent folder owned by the Linux account that should run it. Install and start the user service from that folder:
+
+```sh
+./crocgui --install-user-service
+systemctl --user enable --now crocgui.service
+```
+
+Pass the same `--state-dir`, `--peer-listen`, and optional `--croc` you already use to the install command. Stop the manually launched instance before starting its service. To start at boot and continue after logout, enable lingering for this account with `loginctl enable-linger "$USER"`. The dashboard stays on loopback and its current URL is in the state directory’s `launcher.json`. In WSL the distribution must be running with systemd enabled. Check **Headless startup** in Settings or run `systemctl --user status crocgui.service`.
 
 Discovery prefers LAN interfaces, including the local WSL virtual switch. ZeroTier, Clash TUN, and other recognized tunnels are used for multicast discovery only when no regular multicast interface is available. A direct LAN connection takes priority over a tunnel connection to the same peer.
 

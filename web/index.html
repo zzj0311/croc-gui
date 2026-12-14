@@ -63,7 +63,22 @@
 
   <dialog id="pair-dialog">
     <div class="dialog-head"><h2>Pair a device</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
-    <p>Share your invite through a channel you trust. Each device approves the other’s invite.</p>
+    <label for="pair-address">Direct address</label>
+    <input id="pair-address" placeholder="device.example.net:41773" spellcheck="false">
+    <div class="dialog-actions"><button type="button" class="button primary" id="pair-request">Send pairing request</button></div>
+    <div id="pairing-requests" aria-live="polite"></div>
+    <div class="settings-divider">
+      <h3>One-time code</h3>
+      <p>Both devices use the same croc relay. The code expires in five minutes.</p>
+      <button type="button" class="button secondary" id="make-pair-code">Create code</button>
+      <div class="field-row" id="pair-code-row" hidden><input id="pair-code" aria-label="Your one-time code" readonly spellcheck="false"><button type="button" class="button secondary" id="copy-pair-code">Copy</button></div>
+      <label for="join-pair-code">Code from the other device</label>
+      <div class="field-row"><input id="join-pair-code" spellcheck="false" autocomplete="off"><button type="button" class="button secondary" id="join-pair">Join</button></div>
+    </div>
+    <p id="pairing-message" class="field-message" role="status"></p>
+    <details class="settings-divider" id="legacy-pair">
+    <summary>Pair with an older Croc GUI</summary>
+    <p>Each device approves the other’s invite.</p>
     <label for="my-invite">Your invite</label>
     <div class="field-row"><input id="my-invite" readonly spellcheck="false"><button type="button" class="button secondary" id="copy-invite">Copy</button></div>
     <label for="peer-invite">Invite from the other device</label>
@@ -75,6 +90,7 @@
     </div>
     <p id="pair-error" class="field-message" role="alert"></p>
     <div class="dialog-actions"><button type="button" class="button secondary close">Cancel</button><button type="button" class="button primary" id="review-invite">Review invite</button></div>
+    </details>
   </dialog>
 
   <dialog id="access-dialog">
@@ -82,9 +98,21 @@
     <p id="access-peer"></p>
     <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files without a prompt.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
+    <label for="direct-address">Direct address</label>
+    <input id="direct-address" placeholder="device.example.net:41773" spellcheck="false">
+    <p id="direct-issue" class="muted"></p>
+    <button type="button" class="button secondary" id="add-my-peers">Add my peers</button>
     <p class="muted">Files sent by this paired device are saved automatically to your receive folder.</p>
     <p id="access-error" class="field-message" role="alert"></p>
     <div class="dialog-actions split"><button type="button" class="button danger" id="unpair">Unpair device</button><button type="button" class="button primary" id="access-save">Save access</button></div>
+  </dialog>
+
+  <dialog id="enroll-dialog" aria-labelledby="enroll-title">
+    <div class="dialog-head"><h2 id="enroll-title">Add my peers</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="enroll-device"></p>
+    <div id="enroll-peers"></div>
+    <p id="enroll-message" class="field-message" role="status"></p>
+    <div class="dialog-actions"><button type="button" class="button primary" id="enroll-save">Send introductions</button></div>
   </dialog>
 
   <dialog id="copy-dialog" aria-labelledby="copy-title">
@@ -118,7 +146,17 @@
       <input id="relay-password" type="password" autocomplete="new-password">
       <label class="check" id="clear-password-row" hidden><input id="clear-password" type="checkbox"> Clear saved password</label>
     </div>
-    <label class="check"><input id="auto-start" type="checkbox"> Start at login</label>
+    <label class="check" id="desktop-start-row"><input id="auto-start" type="checkbox"> Start at login</label>
+    <div id="headless-service" class="settings-divider" hidden>
+      <h3>Headless startup</h3>
+      <p id="headless-service-status" role="status"></p>
+      <p>Install the user service with <code>crocgui --install-user-service</code>. Enable it with <code>systemctl --user enable --now crocgui.service</code>.</p>
+    </div>
+    <div class="settings-divider">
+      <label for="pairing-mode">Pairing requests</label>
+      <select id="pairing-mode"><option value="automatic">Automatic</option><option value="ask">Ask every time</option></select>
+      <p>Automatic accepts a valid one-time code or an introduction from any paired device.</p>
+    </div>
     <div class="settings-divider">
       <h3>Updates <span id="app-version" class="muted"></span></h3>
       <label for="github-token">GitHub release token</label>

@@ -33,22 +33,26 @@ type relayConfig struct {
 }
 
 type peer struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Exchange []byte `json:"exchange"`
-	Read     bool   `json:"read"`
-	Update   bool   `json:"update,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Exchange      []byte `json:"exchange"`
+	Read          bool   `json:"read"`
+	Update        bool   `json:"update,omitempty"`
+	DirectAddress string `json:"directAddress,omitempty"`
 }
 
 type settings struct {
-	Name        string          `json:"name"`
-	ReceiveDir  string          `json:"receiveDir"`
-	AutoStart   bool            `json:"autoStart"`
-	Relay       relayConfig     `json:"relay"`
-	GitHubToken string          `json:"githubToken,omitempty"`
-	Peers       map[string]peer `json:"peers"`
-	SigningKey  []byte          `json:"signingKey"`
-	SecretKey   []byte          `json:"secretKey"`
+	Name          string                  `json:"name"`
+	ReceiveDir    string                  `json:"receiveDir"`
+	AutoStart     bool                    `json:"autoStart"`
+	AskPairing    bool                    `json:"askPairing,omitempty"`
+	Introductions map[string]introduction `json:"introductions,omitempty"`
+	Enrollment    map[string]enrollment   `json:"enrollment,omitempty"`
+	Relay         relayConfig             `json:"relay"`
+	GitHubToken   string                  `json:"githubToken,omitempty"`
+	Peers         map[string]peer         `json:"peers"`
+	SigningKey    []byte                  `json:"signingKey"`
+	SecretKey     []byte                  `json:"secretKey"`
 }
 
 type store struct {
@@ -160,6 +164,8 @@ func (s *store) update(edit func(*settings) error) error {
 	for id, p := range s.settings.Peers {
 		next.Peers[id] = p
 	}
+	next.Introductions = cloneRecords(s.settings.Introductions)
+	next.Enrollment = cloneRecords(s.settings.Enrollment)
 	if err := edit(&next); err != nil {
 		return err
 	}
@@ -168,6 +174,14 @@ func (s *store) update(edit func(*settings) error) error {
 	}
 	s.settings = next
 	return nil
+}
+
+func cloneRecords[T any](records map[string]T) map[string]T {
+	copy := make(map[string]T, len(records))
+	for id, record := range records {
+		copy[id] = record
+	}
+	return copy
 }
 
 func (s *store) save(value settings) error {

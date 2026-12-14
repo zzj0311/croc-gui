@@ -24,6 +24,12 @@ type remoteUpdateInfo struct {
 }
 
 func (a *api) handlePeerRPC(s *session, method string, body json.RawMessage) (any, error) {
+	if method == "lan-endpoints" {
+		return a.links.peerEndpoints(s)
+	}
+	if a.pairing != nil && (method == "pair-card" || method == "pair-introduce") {
+		return a.pairing.handleIntroduction(s.peer, method, body)
+	}
 	if method != "update-info" && method != "update-install" && method != "update-install-cached" {
 		return a.jobs.handleRPC(s, method, body)
 	}

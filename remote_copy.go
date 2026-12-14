@@ -286,6 +286,8 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		SourceAdapters:      addAdapters(nil, progress.SourceAdapters...),
 		DestinationAdapters: addAdapters(nil, progress.DestinationAdapters...),
 		FellBack:            progress.FellBack,
+		PayloadTransport:    progress.PayloadTransport,
+		FallbackReason:      progress.FallbackReason,
 	}
 	j.meter = payloadMeter{rate: max(0, progress.BytesPerSecond), lastData: time.Now()}
 	if progress.State == "complete" && j.Transferred == nil {

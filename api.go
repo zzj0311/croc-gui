@@ -33,6 +33,8 @@ type api struct {
 	desktop     *desktopControls
 	update      chan struct{}
 	peerUpdates sync.Mutex
+	pairing     *pairingManager
+	headless    bool
 }
 
 type deviceView struct {
@@ -43,6 +45,8 @@ type deviceView struct {
 	Paired         bool   `json:"paired"`
 	Read           bool   `json:"read"`
 	Update         bool   `json:"update"`
+	DirectAddress  string `json:"directAddress,omitempty"`
+	DirectIssue    string `json:"directIssue,omitempty"`
 }
 
 type configView struct {
@@ -54,13 +58,16 @@ type configView struct {
 	HasGitHubToken bool   `json:"hasGitHubToken"`
 	Version        string `json:"version"`
 	UpdateNotice   string `json:"updateNotice,omitempty"`
+	AskPairing     bool   `json:"askPairing"`
+	HeadlessLinux  bool   `json:"headlessLinux,omitempty"`
 }
 
 type dashboard struct {
-	Config  configView   `json:"config"`
-	Devices []deviceView `json:"devices"`
-	Jobs    []jobView    `json:"jobs"`
-	Croc    bool         `json:"croc"`
+	Config  configView    `json:"config"`
+	Devices []deviceView  `json:"devices"`
+	Jobs    []jobView     `json:"jobs"`
+	Croc    bool          `json:"croc"`
+	Pairing []pairingView `json:"pairing,omitempty"`
 }
 
 func (a *api) handler() http.Handler {
@@ -77,8 +84,10 @@ func (a *api) makeHandler(native bool) http.Handler {
 	})
 	mux.HandleFunc("POST /api/preview", a.pair)
 	mux.HandleFunc("POST /api/pair", a.pair)
+	mux.HandleFunc("POST /api/pairing/{action}", a.pairingAction)
 	mux.HandleFunc("POST /api/peer/{id}", a.peer)
 	mux.HandleFunc("POST /api/settings", a.settings)
+	mux.HandleFunc("GET /api/headless-service", a.headlessStatus)
 	mux.HandleFunc("POST /api/test-relay", a.testRelay)
 	mux.HandleFunc("GET /api/update", func(w http.ResponseWriter, r *http.Request) {
 		view, _, err := latestUpdate(r.Context(), a.store.snapshot().GitHubToken)
@@ -214,13 +223,21 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 			Name: cfg.Name, ReceiveDir: cfg.ReceiveDir, RelayAddress: cfg.Relay.Address,
 			RelayPassword: cfg.Relay.Password != "", AutoStart: cfg.AutoStart,
 			HasGitHubToken: cfg.GitHubToken != "", Version: releaseinfo.Version, UpdateNotice: string(notice),
+			AskPairing: cfg.AskPairing, HeadlessLinux: a.isHeadlessLinux(),
 		},
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
 	}
+	if a.pairing != nil {
+		data.Pairing = a.pairing.views()
+	}
 	for id, p := range cfg.Peers {
 		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update}
+		view.DirectAddress, view.DirectIssue = p.DirectAddress, a.links.directStatus(id)
 		if s := a.links.current(id, ""); s != nil {
 			view.Status, view.ControlAdapter = string(s.route), s.adapter
+			if s.route == directRoute {
+				view.DirectIssue = ""
+			}
 		}
 		data.Devices = append(data.Devices, view)
 	}
@@ -272,6 +289,7 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 				return errors.New("the device exchange key has changed")
 			}
 			p.Read, p.Update = saved.Read, saved.Update
+			p.DirectAddress = saved.DirectAddress
 		} else {
 			p.Read, p.Update = req.Read == nil || *req.Read, req.Update == nil || *req.Update
 		}
@@ -283,14 +301,22 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Read   bool  `json:"read"`
-		Update *bool `json:"update"`
-		Remove bool  `json:"remove"`
+		Read          bool    `json:"read"`
+		Update        *bool   `json:"update"`
+		Remove        bool    `json:"remove"`
+		DirectAddress *string `json:"directAddress,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
 	id := r.PathValue("id")
+	if req.DirectAddress != nil {
+		*req.DirectAddress = strings.TrimSpace(*req.DirectAddress)
+		if *req.DirectAddress != "" && !validDirectAddress(*req.DirectAddress) {
+			reply(w, nil, errors.New("enter a direct address as host:port"))
+			return
+		}
+	}
 	err := a.store.update(func(cfg *settings) error {
 		p, ok := cfg.Peers[id]
 		if !ok {
@@ -300,6 +326,9 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			delete(cfg.Peers, id)
 		} else {
 			p.Read = req.Read
+			if req.DirectAddress != nil {
+				p.DirectAddress = *req.DirectAddress
+			}
 			if req.Update != nil {
 				p.Update = *req.Update
 			}
@@ -308,6 +337,12 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err == nil {
+		if req.DirectAddress != nil {
+			a.links.mu.Lock()
+			delete(a.links.probeAfter, id)
+			delete(a.links.directIssue, id)
+			a.links.mu.Unlock()
+		}
 		if req.Remove {
 			a.links.drop(id)
 			a.jobs.cancelPeer(id, false)
@@ -329,6 +364,7 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 		RelayPassword    string `json:"relayPassword"`
 		ClearPassword    bool   `json:"clearPassword"`
 		AutoStart        bool   `json:"autoStart"`
+		AskPairing       *bool  `json:"askPairing,omitempty"`
 		GitHubToken      string `json:"githubToken"`
 		ClearGitHubToken bool   `json:"clearGitHubToken"`
 	}
@@ -360,6 +396,9 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 	old := a.store.snapshot()
 	err = a.store.update(func(cfg *settings) error {
 		cfg.Name, cfg.ReceiveDir = req.Name, req.ReceiveDir
+		if req.AskPairing != nil {
+			cfg.AskPairing = *req.AskPairing
+		}
 		cfg.Relay.Address = req.RelayAddress
 		if req.ClearPassword || req.RelayAddress == "" {
 			cfg.Relay.Password = ""
@@ -372,6 +411,9 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 			cfg.GitHubToken = req.GitHubToken
 		}
 		if cfg.AutoStart != req.AutoStart {
+			if a.isHeadlessLinux() {
+				return errors.New("manage headless startup with the systemd user service")
+			}
 			if err := setAutoStart(req.AutoStart); err != nil {
 				return err
 			}

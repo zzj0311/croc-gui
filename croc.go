@@ -58,17 +58,19 @@ type crocProcess struct {
 }
 
 type crocSpec struct {
-	Binary   string
-	Work     string
-	Code     string
-	Route    route
-	Relay    relayConfig
-	Endpoint string
-	Port     int
-	Source   string
-	Output   string
-	Progress func(crocProgress)
-	Path     func(crocPath)
+	Binary    string
+	Work      string
+	Code      string
+	Route     route
+	Relay     relayConfig
+	Endpoint  string
+	Port      int
+	Source    string
+	Output    string
+	Progress  func(crocProgress)
+	Path      func(crocPath)
+	NativeP2P bool
+	Transport func(string)
 }
 
 func freshCode() string {
@@ -145,7 +147,11 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 			env = append(env, "CROC_GUI_SKIP_DISCOVERY=1")
 			args = append(args, "--port", strconv.Itoa(spec.Port), "--transfers", "1")
 		} else {
-			args = append(args, "--no-local", "--transport", "relay")
+			mode := "relay"
+			if spec.NativeP2P {
+				mode = "auto"
+			}
+			args = append(args, "--no-local", "--transport", mode)
 		}
 		args = append(args, "--", spec.Source)
 	} else {
@@ -163,9 +169,12 @@ func startCroc(ctx context.Context, spec crocSpec) (*crocProcess, error) {
 func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess, error) {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if spec.Progress != nil || spec.Path != nil {
+	if spec.Progress != nil || spec.Path != nil || spec.Transport != nil {
 		cmd.Env = append(cmd.Env, "CROC_GUI_PROGRESS=1")
-		cmd.Stdout = &progressOutput{report: spec.Progress, path: spec.Path}
+		cmd.Stdout = &progressOutput{report: spec.Progress, path: spec.Path, transport: spec.Transport}
+	}
+	if spec.NativeP2P {
+		cmd.Env = append(cmd.Env, "CROC_GUI_PREFER_P2P=1")
 	}
 	// Child output includes transfer invitations. Keep it out of user-visible
 	// errors and logs. Only extract the progress and socket records.
@@ -211,10 +220,11 @@ type crocProgress struct {
 type crocPath struct{ local, remote netip.Addr }
 
 type progressOutput struct {
-	report  func(crocProgress)
-	path    func(crocPath)
-	line    []byte
-	discard bool
+	report    func(crocProgress)
+	path      func(crocPath)
+	transport func(string)
+	line      []byte
+	discard   bool
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
@@ -241,6 +251,13 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 }
 
 func (o *progressOutput) readLine() {
+	if value, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_TRANSPORT ")); ok && o.transport != nil {
+		switch string(value) {
+		case "tcp", "p2p", "derp", "negotiating", "p2p-setup-failed":
+			o.transport(string(value))
+		}
+		return
+	}
 	if data, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_PATH ")); ok && o.path != nil {
 		local, remote, found := bytes.Cut(data, []byte{'\t'})
 		left, leftErr := netip.ParseAddr(string(local))

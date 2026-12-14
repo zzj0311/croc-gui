@@ -162,17 +162,19 @@ func stageUpdate(m *jobs, prepareArchive func(string) error) (installUpdate, str
 		return installUpdate{}, "", err
 	}
 	worker := filepath.Join(private, filepath.Base(app))
-	input, err := os.Open(app)
-	if err != nil {
-		return installUpdate{}, "", err
-	}
-	defer input.Close()
-	info, err := input.Stat()
-	if err != nil {
-		return installUpdate{}, "", err
-	}
-	if err := writeNewUpdateFile(worker, input, 0700, info.Size()); err != nil {
-		return installUpdate{}, "", err
+	if !m.supervised {
+		input, err := os.Open(app)
+		if err != nil {
+			return installUpdate{}, "", err
+		}
+		defer input.Close()
+		info, err := input.Stat()
+		if err != nil {
+			return installUpdate{}, "", err
+		}
+		if err := writeNewUpdateFile(worker, input, 0700, info.Size()); err != nil {
+			return installUpdate{}, "", err
+		}
 	}
 	data, err := json.Marshal(spec)
 	if err != nil {
@@ -208,6 +210,10 @@ func (u installUpdate) checkFiles() error {
 }
 
 func applyUpdate(request string) error {
+	return applyUpdateMode(request, true)
+}
+
+func applyUpdateMode(request string, restart bool) error {
 	data, err := os.ReadFile(request)
 	if err != nil {
 		return err
@@ -216,7 +222,12 @@ func applyUpdate(request string) error {
 	if err := json.Unmarshal(data, &spec); err != nil {
 		return err
 	}
-	defer os.Remove(request)
+	defer func() {
+		_ = os.Remove(request)
+		if !restart {
+			_ = os.Remove(filepath.Dir(request))
+		}
+	}()
 	parent, moves, err := spec.destinations()
 	if err != nil || filepath.Dir(spec.Staging) != parent ||
 		!strings.HasPrefix(filepath.Base(spec.Staging), ".crocgui-update-") {
@@ -248,6 +259,9 @@ func applyUpdate(request string) error {
 		_ = os.RemoveAll(spec.Staging)
 	}
 	_ = os.WriteFile(filepath.Join(spec.StateDir, "update-status"), []byte(note), 0600)
+	if !restart {
+		return err
+	}
 	args := spec.RestartArgs
 	if len(args) == 0 {
 		args = []string{"--state-dir", spec.StateDir}
@@ -287,7 +301,12 @@ func (m *jobs) startUpdateWorker(worker, requestedBy string) error {
 			return errRemoteUpdateDenied
 		}
 	}
-	cmd := exec.Command(worker, "--apply-update", filepath.Join(filepath.Dir(worker), "update.json"))
+	request := filepath.Join(filepath.Dir(worker), "update.json")
+	if m.supervised {
+		m.serviceUpdate, m.closing = request, true
+		return nil
+	}
+	cmd := exec.Command(worker, "--apply-update", request)
 	hideChildWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		return errors.New("could not start the update installer")

@@ -14,11 +14,12 @@ import (
 const sourceChangedExitCode = 42
 
 type sourceRequest struct {
-	State string
-	Plan  *sourcePlan
-	Route route
-	Relay string
-	Port  int
+	State     string
+	Plan      *sourcePlan
+	Route     route
+	Relay     string
+	Port      int
+	NativeP2P bool
 }
 
 func (m *jobs) startSourceWorker(ctx context.Context, j *job, spec crocSpec) (*crocProcess, error) {
@@ -29,7 +30,10 @@ func (m *jobs) startSourceWorker(ctx context.Context, j *job, spec crocSpec) (*c
 	if err := makePrivateDir(spec.Work); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(sourceRequest{m.store.dir, j.plan, spec.Route, spec.Relay.Address, spec.Port})
+	data, err := json.Marshal(sourceRequest{
+		State: m.store.dir, Plan: j.plan, Route: spec.Route, Relay: spec.Relay.Address,
+		Port: spec.Port, NativeP2P: spec.NativeP2P,
+	})
 	if err != nil {
 		return nil, err
 	}

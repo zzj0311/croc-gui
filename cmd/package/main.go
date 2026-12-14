@@ -100,7 +100,7 @@ func pack(target, output, version string) error {
 	}
 	app := filepath.Join(binDir, "crocgui"+suffix)
 	args := []string{"build", "-mod=mod", "-modfile", modfile, "-trimpath", "-overlay", overlay,
-		"-tags", "desktop,production,purego,crocworker,croc_no_tailcat", "-o", app}
+		"-tags", "desktop,production,purego,crocworker", "-o", app}
 	linkerFlags := "-X=crocgui/internal/releaseinfo.Version=" + version
 	if goos == "windows" {
 		linkerFlags += " -H=windowsgui"
@@ -123,7 +123,7 @@ func pack(target, output, version string) error {
 	}
 	croc := filepath.Join(binDir, "croc"+suffix)
 	if err := run(module, env, goBinary(), "build", "-mod=mod", "-trimpath", "-overlay", overlay,
-		"-tags", "croc_no_tailcat", "-o", croc, crocModule); err != nil {
+		"-o", croc, crocModule); err != nil {
 		return err
 	}
 	if err := copyFile(filepath.Join(source, "LICENSE"), filepath.Join(packageDir, "croc-LICENSE.txt")); err != nil {

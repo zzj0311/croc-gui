@@ -20,6 +20,7 @@ type guiTransferProgress struct {
 	payload   int64
 	reconnect bool
 	paths     map[[2]netip.Addr]bool
+	mode      string
 }
 
 type guiProgressUnit struct {
@@ -73,6 +74,15 @@ func (p *guiTransferProgress) emit() {
 
 // Report sockets that actually carried a file chunk, including data channels
 // added after a reconnect. Handshakes and probes do not call this method.
+func (p *guiTransferProgress) transport(mode string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mode != mode {
+		p.mode = mode
+		fmt.Fprintf(os.Stdout, "\nCROCGUI_TRANSPORT %s\n", mode)
+	}
+}
+
 func (p *guiTransferProgress) observe(conn net.Conn) {
 	local, localOK := conn.LocalAddr().(*net.TCPAddr)
 	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)

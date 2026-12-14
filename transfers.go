@@ -26,16 +26,17 @@ type fetchRequest struct {
 }
 
 type offer struct {
-	ID       string        `json:"id"`
-	Attempt  string        `json:"attempt"`
-	Fetch    string        `json:"fetch,omitempty"`
-	Name     string        `json:"name"`
-	Code     string        `json:"code"`
-	Password string        `json:"password,omitempty"`
-	Port     int           `json:"port,omitempty"`
-	Bytes    int64         `json:"bytes"`
-	Update   *signedUpdate `json:"update,omitempty"`
-	FellBack bool          `json:"fellBack,omitempty"`
+	ID             string        `json:"id"`
+	Attempt        string        `json:"attempt"`
+	Fetch          string        `json:"fetch,omitempty"`
+	Name           string        `json:"name"`
+	Code           string        `json:"code"`
+	Password       string        `json:"password,omitempty"`
+	Port           int           `json:"port,omitempty"`
+	Bytes          int64         `json:"bytes"`
+	Update         *signedUpdate `json:"update,omitempty"`
+	FellBack       bool          `json:"fellBack,omitempty"`
+	FallbackReason string        `json:"fallbackReason,omitempty"`
 }
 
 type jobRequest struct {
@@ -219,6 +220,12 @@ func (m *jobs) sendJob(j *job) {
 				}
 			}
 			if routeErr == nil {
+				m.mu.Lock()
+				j.FallbackReason = "Direct transfer could not start or continue"
+				if errors.As(err, &rejected) && string(rejected) == directUnavailable {
+					j.FallbackReason = "Direct file-data TCP ports unreachable"
+				}
+				m.mu.Unlock()
 				attempt, err = m.sendAttempt(j, via, true)
 			} else {
 				err = routeErr
@@ -253,6 +260,11 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	ctx, cancel := context.WithCancel(j.ctx)
 	defer cancel()
 	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes, FellBack: fellBack}
+	if fellBack {
+		m.mu.Lock()
+		req.FallbackReason = j.FallbackReason
+		m.mu.Unlock()
+	}
 	if j.updatePackage != nil {
 		req.Update = &j.updatePackage.proof
 	}
@@ -277,7 +289,9 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	spec := crocSpec{
 		Binary: m.binary, Work: work, Code: req.Code, Route: s.route, Relay: cfg,
 		Port: base, Progress: func(p crocProgress) { m.transferProgress(j, s.route, p) },
-		Path: func(path crocPath) { m.senderPath(j, s.route, path) },
+		Path:      func(path crocPath) { m.senderPath(j, s.route, path) },
+		NativeP2P: s.route == relayRoute,
+		Transport: func(mode string) { m.recordTransport(j, s.route, mode) },
 	}
 	var p *crocProcess
 	var err error
@@ -470,6 +484,9 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
 	j.Transferred, j.Resumed = nil, 0
 	j.transferPath, j.meter = transferPath{FellBack: fellBack}, payloadMeter{}
+	if fellBack && len(req.FallbackReason) <= 160 {
+		j.FallbackReason = req.FallbackReason
+	}
 	destination := m.store.snapshot().ReceiveDir
 	if pkg != nil {
 		destination = j.dir
@@ -567,8 +584,9 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	p, err := startCroc(a.ctx, crocSpec{
 		Binary: m.binary, Work: filepath.Join(dir, "croc"), Code: req.Code,
 		Route: via, Relay: cfg, Endpoint: endpoint, Output: inbox,
-		Progress: func(p crocProgress) { m.transferProgress(j, via, p) },
-		Path:     func(path crocPath) { m.receiverPath(j, a, via, path) },
+		Progress:  func(p crocProgress) { m.transferProgress(j, via, p) },
+		Path:      func(path crocPath) { m.receiverPath(j, a, via, path) },
+		Transport: func(mode string) { m.recordTransport(j, via, mode) },
 	})
 	if err != nil {
 		return "", err

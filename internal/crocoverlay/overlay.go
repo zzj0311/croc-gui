@@ -40,7 +40,10 @@ func Write(module, dir string) (string, error) {
 			{"\t\tc.TotalSent += int64(len(data[8:]))", `		if p := c.guiProgress; p != nil {
 			if !guiPathReported {
 				guiPathReported = true
-				p.observe(dataConn.Connection())
+				if c.selectedDataTransport.Load() != selectedTransportTailcat {
+					p.transport("tcp")
+					p.observe(dataConn.Connection())
+				}
 			}
 			p.advance(nil, int64(len(data[8:])))
 		}
@@ -48,7 +51,10 @@ func Write(module, dir string) (string, error) {
 			{"\tvar compressedBuffer []byte\n\tfor {", "\tvar compressedBuffer []byte\n\tvar guiPathReported bool\n\tfor {"},
 			{"\t\t\tif queue.progress != nil {", `			if !guiPathReported && c.guiProgress != nil {
 				guiPathReported = true
-				c.guiProgress.observe(dataConn.Connection())
+				if c.selectedDataTransport.Load() != selectedTransportTailcat {
+					c.guiProgress.transport("tcp")
+					c.guiProgress.observe(dataConn.Connection())
+				}
 			}
 			if queue.progress != nil {`},
 			{"\tcase message.TypeFinished:\n\t\terr = message.Send", `	case message.TypeFinished:
@@ -66,6 +72,40 @@ func Write(module, dir string) (string, error) {
 		} else {
 			c.fread, err = os.Open(pathToFile)
 		}`},
+		},
+		"tailcat_negotiation.go": {
+			{"\tif localTailcat && c.tailcat.peerCapable {", `	if localTailcat && c.tailcat.peerCapable {
+		if c.guiProgress != nil {
+			c.guiProgress.transport("negotiating")
+		}`},
+			{"func (c *Client) tailcatError(stage string, err error, tokenValue string) error {", `func (c *Client) tailcatError(stage string, err error, tokenValue string) error {
+	if c.guiProgress != nil {
+		c.guiProgress.transport("p2p-setup-failed")
+	}`},
+			{"func (c *Client) tailcatPathEvent(status string) {", `func (c *Client) tailcatPathEvent(status string) {
+	if p := c.guiProgress; p != nil {
+		switch status {
+		case "path=direct":
+			p.transport("p2p")
+		case "path=derp":
+			p.transport("derp")
+		case "path=connecting":
+			p.transport("negotiating")
+		}
+	}`},
+		},
+		"staged_transport.go": {
+			{"\t\"fmt\"\n", "\t\"fmt\"\n\t\"os\"\n"},
+			{"\treturn stagedRelayDelay\n", `	if os.Getenv("CROC_GUI_PREFER_P2P") == "1" {
+		return 8 * time.Second
+	}
+	return stagedRelayDelay
+`},
+			{"\treturn stagedSelectionTimeout\n", `	if os.Getenv("CROC_GUI_PREFER_P2P") == "1" {
+		return 12 * time.Second
+	}
+	return stagedSelectionTimeout
+`},
 		},
 		"chunk_queue.go": {
 			{"\tc.startSenderUnit(attempt, file, c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,\n\t\tc.currentFileUsesCompression(), c.CurrentFileChunkRanges, nil)", `	var progress func(int64, int)

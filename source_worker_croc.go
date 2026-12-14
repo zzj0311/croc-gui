@@ -53,6 +53,9 @@ func runSourceWorker(ctx context.Context) int {
 		ops.RelayAddress = req.Relay
 		ops.DisableLocal = true
 		ops.Transport = croc.TransportRelay
+		if req.NativeP2P {
+			ops.Transport = croc.TransportAuto
+		}
 	}
 	c, err := croc.NewCtx(ctx, ops)
 	if err != nil {

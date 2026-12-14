@@ -97,13 +97,17 @@ func (s *session) send(p packet) error {
 }
 
 func readPacket(reader io.Reader) (packet, error) {
+	return readPacketLimit(reader, maxMessage)
+}
+
+func readPacketLimit(reader io.Reader, limit uint32) (packet, error) {
 	var header [4]byte
 	var p packet
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return p, err
 	}
 	size := binary.BigEndian.Uint32(header[:])
-	if size == 0 || size > maxMessage {
+	if size == 0 || size > limit {
 		return p, errors.New("invalid peer message size")
 	}
 	data := make([]byte, size)
@@ -185,6 +189,10 @@ type links struct {
 	relayWork   map[string]context.CancelFunc
 	forcedRelay map[string]time.Time
 	listener    net.Listener
+	probing     map[string]bool
+	probeAfter  map[string]time.Time
+	directIssue map[string]string
+	pairing     *pairingManager
 }
 
 func startLinks(ctx context.Context, s *store, bind string, rpc func(*session, string, json.RawMessage) (any, error)) (*links, error) {
@@ -196,6 +204,7 @@ func startLinks(ctx context.Context, s *store, bind string, rpc func(*session, s
 		ctx: ctx, store: s, rpc: rpc, listener: listener,
 		nearby: make(map[string]discovery), sessions: make(map[string]map[route]*session),
 		relayWork: make(map[string]context.CancelFunc), forcedRelay: make(map[string]time.Time),
+		probing: make(map[string]bool), probeAfter: make(map[string]time.Time), directIssue: make(map[string]string),
 	}
 	context.AfterFunc(ctx, func() {
 		_ = listener.Close()
@@ -229,7 +238,8 @@ func (l *links) discover() {
 	}()
 	for l.ctx.Err() == nil {
 		currentName := l.store.snapshot().Name
-		interfaces, addresses := multicastInterfaces(lanInterfaces())
+		lan := l.advertisedInterfaces()
+		interfaces, addresses := multicastInterfaces(lan)
 		if server == nil || name != currentName || !slices.Equal(registeredAddresses, addresses) {
 			if server != nil {
 				server.Shutdown()
@@ -237,8 +247,13 @@ func (l *links) discover() {
 			}
 			name, registeredAddresses = currentName, addresses
 			if len(interfaces) > 0 {
-				server, _ = zeroconf.Register("Croc GUI "+id[:12], serviceType, "local.", port,
-					[]string{"id=" + id, "name=" + name}, interfaces)
+				var ips []string
+				for _, address := range addresses {
+					_, ip, _ := strings.Cut(address, " ")
+					ips = append(ips, ip)
+				}
+				server, _ = zeroconf.RegisterProxy("Croc GUI "+id[:12], serviceType, "local.", port,
+					"crocgui-"+id[:12], ips, []string{"id=" + id, "name=" + name}, interfaces)
 			}
 		}
 		l.browse(interfaces)
@@ -361,6 +376,15 @@ func (l *links) secure(ctx context.Context, raw net.Conn, expected string, via r
 	conn := tls.Server(raw, l.tlsConfig(expected, false))
 	if client {
 		conn = tls.Client(raw, l.tlsConfig(expected, true))
+	} else if via == directRoute && l.pairing != nil {
+		config := l.tlsConfig(expected, false)
+		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if slices.Contains(hello.SupportedProtos, pairingProtocol) {
+				return l.pairing.tlsConfig("", false), nil
+			}
+			return nil, nil
+		}
+		conn = tls.Server(raw, config)
 	}
 	if err := conn.HandshakeContext(deadline); err != nil {
 		stop()
@@ -372,6 +396,10 @@ func (l *links) secure(ctx context.Context, raw net.Conn, expected string, via r
 		return deadline.Err()
 	}
 	id, _ := certID(conn.ConnectionState().PeerCertificates[0])
+	if conn.ConnectionState().NegotiatedProtocol == pairingProtocol && l.pairing != nil {
+		l.pairing.accept(conn)
+		return nil
+	}
 	s := &session{
 		peer: id, route: via, conn: conn, preferred: client == (l.store.id < id),
 		adapter: socketAdapter(raw.LocalAddr()),
@@ -545,10 +573,13 @@ func (l *links) maintain() {
 	defer ticker.Stop()
 	for l.ctx.Err() == nil {
 		cfg := l.store.snapshot()
+		nearby := make(map[string][]string)
 		for _, d := range l.discoveries() {
-			current := l.current(d.ID, directRoute)
-			if _, ok := cfg.Peers[d.ID]; ok && (current == nil || current.tunnel) {
-				go l.dialLAN(d)
+			nearby[d.ID] = d.Addresses
+		}
+		for id, p := range cfg.Peers {
+			if s := l.current(id, directRoute); (s == nil || s.tunnel) && l.startProbe(id) {
+				go l.probeDirect(p, nearby[id])
 			}
 		}
 		l.updateRelayWorkers(cfg)
@@ -560,29 +591,47 @@ func (l *links) maintain() {
 	}
 }
 
-func (l *links) dialLAN(d discovery) {
+func (l *links) dialLAN(id string, addresses []string, manual string) string {
 	interfaces := lanInterfaces()
 	type candidate struct {
 		address  string
 		priority int
 	}
-	candidates := make([]candidate, 0, len(d.Addresses))
-	for _, address := range d.Addresses {
+	candidates := make([]candidate, 0, len(addresses)+1)
+	for _, address := range addresses {
+		if address == manual {
+			continue
+		}
 		host, _, _ := net.SplitHostPort(address)
 		candidates = append(candidates, candidate{address, lanAddressPriority(interfaces, net.ParseIP(host))})
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int { return a.priority - b.priority })
+	if manual != "" {
+		candidates = append([]candidate{{manual, onLinkAddress}}, candidates...)
+	}
+	issue := "No direct address discovered"
 	for _, candidate := range candidates {
-		current := l.current(d.ID, directRoute)
-		if l.ctx.Err() != nil || current != nil && (!current.tunnel || candidate.priority != onLinkAddress) {
-			return
+		current := l.current(id, directRoute)
+		if l.ctx.Err() != nil || current != nil && !current.tunnel {
+			return ""
+		}
+		if current != nil && candidate.priority != onLinkAddress {
+			continue
 		}
 		dialer := net.Dialer{Timeout: 750 * time.Millisecond}
 		conn, err := dialer.DialContext(l.ctx, "tcp", candidate.address)
-		if err == nil && l.secure(l.ctx, conn, d.ID, directRoute, true) == nil {
-			return
+		if err != nil {
+			if issue != "Direct peer authentication failed" {
+				issue = "Direct peer TCP port unreachable"
+			}
+			continue
 		}
+		if l.secure(l.ctx, conn, id, directRoute, true) == nil || l.current(id, directRoute) != nil {
+			return ""
+		}
+		issue = "Direct peer authentication failed"
 	}
+	return issue
 }
 
 func (l *links) updateRelayWorkers(cfg settings) {

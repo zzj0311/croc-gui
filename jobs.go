@@ -62,14 +62,16 @@ type job struct {
 type remoteKey struct{ peer, id string }
 
 type jobs struct {
-	ctx         context.Context
-	store       *store
-	tree        fileTree
-	links       *links
-	binary      string
-	worker      string
-	work        string
-	restartArgs []string
+	ctx           context.Context
+	store         *store
+	tree          fileTree
+	links         *links
+	binary        string
+	worker        string
+	work          string
+	restartArgs   []string
+	supervised    bool
+	serviceUpdate string
 
 	mu      sync.Mutex
 	tasks   sync.WaitGroup
@@ -150,7 +152,7 @@ func (m *jobs) connectTransfer(j *job, via route, fellBack bool) {
 	if !terminal(j.State) && j.ctx.Err() == nil {
 		j.State, j.Route, j.Percent = "connecting", via, -1
 		j.Transferred, j.Resumed = nil, 0
-		j.transferPath, j.meter = transferPath{FellBack: fellBack}, payloadMeter{}
+		j.transferPath, j.meter = transferPath{FellBack: fellBack, FallbackReason: j.FallbackReason}, payloadMeter{}
 		j.updated = time.Now()
 	}
 }

@@ -12,6 +12,37 @@ type transferPath struct {
 	SourceAdapters      []string `json:"sourceAdapters,omitempty"`
 	DestinationAdapters []string `json:"destinationAdapters,omitempty"`
 	FellBack            bool     `json:"fellBack,omitempty"`
+	PayloadTransport    string   `json:"payloadTransport,omitempty"`
+	FallbackReason      string   `json:"fallbackReason,omitempty"`
+}
+
+func (m *jobs) recordTransport(j *job, via route, mode string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch mode {
+	case "p2p-setup-failed":
+		if j.FallbackReason == "" {
+			j.FallbackReason = "Native P2P setup could not finish"
+		}
+		return
+	case "negotiating":
+		if j.PayloadTransport != "" {
+			return
+		}
+	case "tcp":
+		mode = "croc-relay"
+		if via == directRoute {
+			mode = "direct-tcp"
+		} else if j.PayloadTransport != "" && j.PayloadTransport != "croc-relay" {
+			j.FellBack = true
+			if j.FallbackReason == "" {
+				j.FallbackReason = "Native P2P fell back to the croc relay"
+			}
+		}
+	default:
+		j.SourceAdapters, j.DestinationAdapters = nil, nil
+	}
+	j.PayloadTransport = mode
 }
 
 const (
