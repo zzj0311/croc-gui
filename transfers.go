@@ -18,7 +18,10 @@ import (
 	"crocgui/internal/releaseinfo"
 )
 
-const directUnavailable = "direct croc ports are unreachable"
+const (
+	directUnavailable  = "direct croc ports are unreachable"
+	directPayloadIssue = "Direct file-data TCP ports unreachable"
+)
 
 type fetchRequest struct {
 	ID   string    `json:"id"`
@@ -43,6 +46,8 @@ type jobRequest struct {
 	ID             string   `json:"id"`
 	Attempt        string   `json:"attempt,omitempty"`
 	SourceAdapters []string `json:"sourceAdapters,omitempty"`
+	FellBack       bool     `json:"fellBack,omitempty"`
+	FallbackReason string   `json:"fallbackReason,omitempty"`
 }
 
 type receiveResult struct {
@@ -210,7 +215,7 @@ func (m *jobs) sendJob(j *job) {
 			if attempt != "" {
 				var previous receiveResult
 				ctx, cancel := context.WithTimeout(j.ctx, 7*time.Second)
-				routeErr = via.call(ctx, "abort", jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: m.sourceAdapters(j)}, &previous)
+				routeErr = via.call(ctx, "abort", m.sourceStatus(j, attempt), &previous)
 				cancel()
 				if routeErr == nil && previous.State == "complete" {
 					m.recordReceiverPath(j, directRoute, previous, make(map[netip.Addr]string))
@@ -223,7 +228,7 @@ func (m *jobs) sendJob(j *job) {
 				m.mu.Lock()
 				j.FallbackReason = "Direct transfer could not start or continue"
 				if errors.As(err, &rejected) && string(rejected) == directUnavailable {
-					j.FallbackReason = "Direct file-data TCP ports unreachable"
+					j.FallbackReason = directPayloadIssue
 				}
 				m.mu.Unlock()
 				attempt, err = m.sendAttempt(j, via, true)
@@ -325,7 +330,6 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 		j.State = "transferring"
 	}
 	m.mu.Unlock()
-	request := jobRequest{ID: j.ID, Attempt: req.Attempt}
 	mapped := make(map[netip.Addr]string)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -350,7 +354,7 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 			return req.Attempt, errors.New("did not receive the destination's completion confirmation")
 		case <-ticker.C:
 			var result receiveResult
-			request.SourceAdapters = m.sourceAdapters(j)
+			request := m.sourceStatus(j, req.Attempt)
 			poll, stop := context.WithTimeout(ctx, 4*time.Second)
 			err := m.links.call(poll, j.Peer, "status", request, &result)
 			stop()
@@ -361,8 +365,12 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 				continue
 			}
 			m.recordReceiverPath(j, s.route, result, mapped)
-			if result.State != "transferring" && !slices.Equal(request.SourceAdapters, m.sourceAdapters(j)) {
-				m.reportSourcePath(j, req.Attempt)
+			if result.State != "transferring" {
+				current := m.sourceStatus(j, req.Attempt)
+				if request.FallbackReason != current.FallbackReason || request.FellBack != current.FellBack ||
+					!slices.Equal(request.SourceAdapters, current.SourceAdapters) {
+					m.reportSourcePath(j, req.Attempt)
+				}
 			}
 			switch result.State {
 			case "complete":
@@ -380,13 +388,13 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 // Short transfers may complete before the receiver's first status response.
 // Send any newly learned source adapters back for its history row.
 func (m *jobs) reportSourcePath(j *job, attempt string) {
-	adapters := m.sourceAdapters(j)
-	if len(adapters) == 0 {
+	request := m.sourceStatus(j, attempt)
+	if len(request.SourceAdapters) == 0 && !request.FellBack {
 		return
 	}
 	ctx, cancel := context.WithTimeout(j.ctx, 2*time.Second)
 	defer cancel()
-	_ = m.links.call(ctx, j.Peer, "status", jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: adapters}, nil)
+	_ = m.links.call(ctx, j.Peer, "status", request, nil)
 }
 
 func (m *jobs) receiveOffer(s *session, req offer) error {
@@ -424,6 +432,13 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 		endpoint = net.JoinHostPort(host, strconv.Itoa(req.Port))
 		cfg = relayConfig{Password: req.Password}
 		if !directDataReachable(m.ctx, endpoint, req.Password) {
+			if req.Fetch != "" {
+				m.mu.Lock()
+				if fetch := m.items[req.Fetch]; fetch != nil && fetch.Kind == "fetch" && fetch.Peer == s.peer && !terminal(fetch.State) {
+					fetch.FallbackReason = directPayloadIssue
+				}
+				m.mu.Unlock()
+			}
 			return errors.New(directUnavailable)
 		}
 	} else if cfg.Address != "" {
@@ -667,6 +682,12 @@ func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, 
 	}
 	if req.Attempt == a.id {
 		j.SourceAdapters = addAdapters(j.SourceAdapters, req.SourceAdapters...)
+		if req.FellBack && j.Route == relayRoute {
+			j.FellBack = true
+			if req.FallbackReason != "" && len(req.FallbackReason) <= 160 {
+				j.FallbackReason = req.FallbackReason
+			}
+		}
 	}
 	if method == "end" && !terminal(j.State) {
 		m.finishLocked(j, errors.New("the sending device could not finish this transfer"), "")
@@ -701,7 +722,11 @@ func (m *jobs) remoteCancel(peerID, id string, fetchError bool) {
 	}
 	if fetchError {
 		if j.Kind == "fetch" && j.ID == id {
-			m.finishLocked(j, fmt.Errorf("the source could not prepare or transfer the selection"), "")
+			err := fmt.Errorf("the source could not prepare or transfer the selection")
+			if j.FallbackReason == directPayloadIssue {
+				err = errors.New("the source's direct file-data TCP ports were unreachable")
+			}
+			m.finishLocked(j, err, "")
 		}
 	} else {
 		m.cancelLocked(j)

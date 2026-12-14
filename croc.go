@@ -253,7 +253,7 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 func (o *progressOutput) readLine() {
 	if value, ok := bytes.CutPrefix(o.line, []byte("CROCGUI_TRANSPORT ")); ok && o.transport != nil {
 		switch string(value) {
-		case "tcp", "p2p", "derp", "negotiating", "p2p-setup-failed":
+		case "tcp", "p2p", "derp", "negotiating", "p2p-setup-failed", "p2p-listener-failed", "p2p-peer-failed":
 			o.transport(string(value))
 		}
 		return

@@ -80,7 +80,14 @@ func Write(module, dir string) (string, error) {
 		}`},
 			{"func (c *Client) tailcatError(stage string, err error, tokenValue string) error {", `func (c *Client) tailcatError(stage string, err error, tokenValue string) error {
 	if c.guiProgress != nil {
-		c.guiProgress.transport("p2p-setup-failed")
+		switch stage {
+		case "listener setup":
+			c.guiProgress.transport("p2p-listener-failed")
+		case "peer connection", "peer readiness":
+			c.guiProgress.transport("p2p-peer-failed")
+		default:
+			c.guiProgress.transport("p2p-setup-failed")
+		}
 	}`},
 			{"func (c *Client) tailcatPathEvent(status string) {", `func (c *Client) tailcatPathEvent(status string) {
 	if p := c.guiProgress; p != nil {
@@ -97,12 +104,12 @@ func Write(module, dir string) (string, error) {
 		"staged_transport.go": {
 			{"\t\"fmt\"\n", "\t\"fmt\"\n\t\"os\"\n"},
 			{"\treturn stagedRelayDelay\n", `	if os.Getenv("CROC_GUI_PREFER_P2P") == "1" {
-		return 8 * time.Second
+		return 15 * time.Second
 	}
 	return stagedRelayDelay
 `},
 			{"\treturn stagedSelectionTimeout\n", `	if os.Getenv("CROC_GUI_PREFER_P2P") == "1" {
-		return 12 * time.Second
+		return 22 * time.Second
 	}
 	return stagedSelectionTimeout
 `},

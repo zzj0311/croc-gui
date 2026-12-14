@@ -20,9 +20,16 @@ func (m *jobs) recordTransport(j *job, via route, mode string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch mode {
-	case "p2p-setup-failed":
+	case "p2p-setup-failed", "p2p-listener-failed", "p2p-peer-failed":
 		if j.FallbackReason == "" {
-			j.FallbackReason = "Native P2P setup could not finish"
+			switch mode {
+			case "p2p-listener-failed":
+				j.FallbackReason = "Native P2P could not start its listener"
+			case "p2p-peer-failed":
+				j.FallbackReason = "Native P2P could not connect to the peer"
+			default:
+				j.FallbackReason = "Native P2P setup could not finish"
+			}
 		}
 		return
 	case "negotiating":
@@ -130,10 +137,11 @@ func (m *jobs) receiverPath(j *job, a *receiveAttempt, via route, path crocPath)
 	}
 }
 
-func (m *jobs) sourceAdapters(j *job) []string {
+func (m *jobs) sourceStatus(j *job, attempt string) jobRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return j.SourceAdapters
+	return jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: j.SourceAdapters,
+		FellBack: j.FellBack, FallbackReason: j.FallbackReason}
 }
 
 func (m *jobs) recordReceiverPath(j *job, via route, result receiveResult, mapped map[netip.Addr]string) {

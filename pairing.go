@@ -183,7 +183,12 @@ func (m *pairingManager) exchange(conn *tls.Conn, x *pairingExchange, client boo
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	status := "failed"
-	defer func() { m.setStatus(x, status) }()
+	defer func() {
+		if status == "failed" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			status = "expired"
+		}
+		m.setStatus(x, status)
+	}()
 	_ = conn.SetReadDeadline(x.expires)
 	state := conn.ConnectionState()
 	remoteID, err := certID(state.PeerCertificates[0])

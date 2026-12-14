@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -240,5 +241,55 @@ func TestInstallRollsBackWhenReplacementIsMissing(t *testing.T) {
 		if err != nil || string(data) != want {
 			t.Fatalf("%s was not restored: %q, %v", name, data, err)
 		}
+	}
+}
+
+func TestServiceUpdateInstallsWithoutStartingAChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd service mode is for Linux")
+	}
+	dir := t.TempDir()
+	spec := installUpdate{
+		StateDir: filepath.Join(dir, "state"),
+		Staging:  filepath.Join(dir, ".crocgui-update-test"),
+		App:      filepath.Join(dir, "crocgui"),
+	}
+	requestDir := filepath.Join(spec.StateDir, "updates", "request-test")
+	for _, folder := range []string{requestDir, spec.Staging} {
+		if err := os.MkdirAll(folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"crocgui", "croc"} {
+		for filename, content := range map[string]string{
+			filepath.Join(dir, name):          "old",
+			filepath.Join(spec.Staging, name): "new",
+		} {
+			if err := os.WriteFile(filename, []byte(content), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	request := filepath.Join(requestDir, "update.json")
+	data, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(request, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture binaries cannot execute. A successful return also checks
+	// that the installer left starting the replacement to systemd.
+	if err := applyUpdateMode(request, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"crocgui", "croc"} {
+		body, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(body) != "new" {
+			t.Fatalf("%s was not replaced: %q %v", name, body, err)
+		}
+	}
+	if _, err := os.Stat(requestDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the managed install left its private request directory: %v", err)
 	}
 }
