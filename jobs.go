@@ -77,6 +77,7 @@ type jobs struct {
 	restartArgs   []string
 	supervised    bool
 	serviceUpdate string
+	previews      *previewCache
 
 	mu             sync.Mutex
 	tasks          sync.WaitGroup
@@ -98,10 +99,12 @@ func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 		savedStages:    make(map[string]*retainedReceive),
 		directReceives: make(map[remoteKey]*directReceive),
 		sleepChanged:   make(chan struct{}, 1), sleepDone: make(chan struct{}),
+		previews: newPreviewCache(s.dir),
 	}
 	m.restoreReceives()
 	_, _ = m.cleanRetained(time.Now(), false)
 	pruneUpdateDownloads(s.dir, time.Now())
+	m.previews.prune(time.Now(), s.snapshot().Peers)
 	m.restoreJobs(time.Now())
 	go m.reap()
 	go m.keepAwake(acquireSleepInhibitor)
@@ -247,6 +250,7 @@ func (m *jobs) reap() {
 		case now := <-ticker.C:
 			_, _ = m.cleanRetained(now, false)
 			pruneUpdateDownloads(m.store.dir, now)
+			m.previews.prune(now, m.store.snapshot().Peers)
 			var dirs []string
 			m.mu.Lock()
 			for key, saved := range m.savedStages {
@@ -456,7 +460,7 @@ func (m *jobs) startFetchLocked(id string, refs []fileRef, resumeID string) (job
 	m.workerLocked(func() {
 		ctx, cancel := context.WithTimeout(j.ctx, 10*time.Second)
 		defer cancel()
-		if err := m.links.call(ctx, j.Peer, "fetch", fetchRequest{ID: j.ID, Refs: j.refs, Resume: j.continuation()}, nil); err != nil {
+		if err := m.callReadPeer(ctx, j.Peer, "fetch", fetchRequest{ID: j.ID, Refs: j.refs, Resume: j.continuation()}, nil); err != nil {
 			m.finish(j, err, "")
 		}
 	})

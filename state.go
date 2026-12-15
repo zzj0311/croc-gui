@@ -33,28 +33,28 @@ type relayConfig struct {
 }
 
 type peer struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	Exchange       []byte `json:"exchange"`
-	Read           bool   `json:"read"`
-	Update         bool   `json:"update,omitempty"`
-	ManageBrowsing bool   `json:"manageBrowsing,omitempty"`
-	DirectAddress  string `json:"directAddress,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Exchange      []byte `json:"exchange"`
+	Read          bool   `json:"read"`
+	Update        bool   `json:"update,omitempty"`
+	DirectAddress string `json:"directAddress,omitempty"`
 }
 
 type settings struct {
-	Name          string                  `json:"name"`
-	ReceiveDir    string                  `json:"receiveDir"`
-	AutoStart     bool                    `json:"autoStart"`
-	AskPairing    bool                    `json:"askPairing,omitempty"`
-	Introductions map[string]introduction `json:"introductions,omitempty"`
-	Enrollment    map[string]enrollment   `json:"enrollment,omitempty"`
-	Relay         relayConfig             `json:"relay"`
-	GitHubToken   string                  `json:"githubToken,omitempty"`
-	Peers         map[string]peer         `json:"peers"`
-	Browser       browserPreferences      `json:"browser,omitempty"`
-	SigningKey    []byte                  `json:"signingKey"`
-	SecretKey     []byte                  `json:"secretKey"`
+	Name           string                  `json:"name"`
+	ReceiveDir     string                  `json:"receiveDir"`
+	AutoStart      bool                    `json:"autoStart"`
+	AskPairing     bool                    `json:"askPairing,omitempty"`
+	Introductions  map[string]introduction `json:"introductions,omitempty"`
+	Enrollment     map[string]enrollment   `json:"enrollment,omitempty"`
+	Relay          relayConfig             `json:"relay"`
+	GitHubToken    string                  `json:"githubToken,omitempty"`
+	Peers          map[string]peer         `json:"peers"`
+	Browser        browserPreferences      `json:"browser,omitempty"`
+	PreviewLimitMB *int                    `json:"previewLimitMB,omitempty"`
+	SigningKey     []byte                  `json:"signingKey"`
+	SecretKey      []byte                  `json:"secretKey"`
 }
 
 type store struct {

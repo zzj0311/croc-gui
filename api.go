@@ -47,7 +47,6 @@ type deviceView struct {
 	Paired         bool   `json:"paired"`
 	Read           bool   `json:"read"`
 	Update         bool   `json:"update"`
-	ManageBrowsing bool   `json:"manageBrowsing,omitempty"`
 	DirectAddress  string `json:"directAddress,omitempty"`
 	DirectIssue    string `json:"directIssue,omitempty"`
 }
@@ -65,6 +64,7 @@ type configView struct {
 	HeadlessLinux  bool         `json:"headlessLinux,omitempty"`
 	UpdatePlatform string       `json:"updatePlatform"`
 	BrowserHomes   browserHomes `json:"browserHomes"`
+	PreviewLimitMB int          `json:"previewLimitMB"`
 }
 
 type dashboard struct {
@@ -116,6 +116,7 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
 	mux.HandleFunc("POST /api/peer/{id}/resolve-folder", a.resolveFolder)
 	mux.HandleFunc("POST /api/peer/{id}/browse-edit", a.editBrowser)
+	mux.HandleFunc("POST /api/peer/{id}/file-preview", a.filePreview)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
 	mux.HandleFunc("GET /api/peer/{id}/copy-targets", a.copyTargets)
 	mux.HandleFunc("POST /api/peer/{id}/copy", a.copy)
@@ -175,7 +176,7 @@ func (a *api) makeHandler(native bool) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		if !native && r.Host != a.host {
 			http.Error(w, "Invalid dashboard host", http.StatusMisdirectedRequest)
 			return
@@ -245,6 +246,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 			AskPairing: cfg.AskPairing, HeadlessLinux: a.isHeadlessLinux(),
 			UpdatePlatform: packageLabel(),
 			BrowserHomes:   cfg.Browser.Homes,
+			PreviewLimitMB: cfg.previewLimitMB(),
 		},
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
 		SavedPartials: a.jobs.savedPartialCount(), UpdateDownloads: partialUpdateViews(a.store.dir),
@@ -254,7 +256,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		data.Pairing = a.pairing.views()
 	}
 	for id, p := range cfg.Peers {
-		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update, ManageBrowsing: p.ManageBrowsing}
+		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update}
 		view.DirectAddress, view.DirectIssue = p.DirectAddress, a.links.directStatus(id)
 		if s := a.links.current(id, ""); s != nil {
 			view.Status, view.ControlAdapter = string(s.route), s.adapter
@@ -312,7 +314,6 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 				return errors.New("the device exchange key has changed")
 			}
 			p.Read, p.Update = saved.Read, saved.Update
-			p.ManageBrowsing = saved.ManageBrowsing
 			p.DirectAddress = saved.DirectAddress
 		} else {
 			p.Read, p.Update = req.Read == nil || *req.Read, req.Update == nil || *req.Update
@@ -327,7 +328,7 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Read           bool    `json:"read"`
 		Update         *bool   `json:"update"`
-		ManageBrowsing *bool   `json:"manageBrowsing,omitempty"`
+		ManageBrowsing *bool   `json:"manageBrowsing,omitempty"` // Accepted from older dashboard builds.
 		Remove         bool    `json:"remove"`
 		DirectAddress  *string `json:"directAddress,omitempty"`
 	}
@@ -351,12 +352,6 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			delete(cfg.Peers, id)
 		} else {
 			p.Read = req.Read
-			if req.ManageBrowsing != nil {
-				p.ManageBrowsing = *req.ManageBrowsing
-			}
-			if !p.Read {
-				p.ManageBrowsing = false
-			}
 			if req.DirectAddress != nil {
 				p.DirectAddress = *req.DirectAddress
 			}
@@ -377,6 +372,7 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 		if req.Remove {
 			a.links.drop(id)
 			a.jobs.cancelPeer(id, false)
+			a.jobs.previews.purge(id)
 		} else if !req.Read {
 			a.jobs.cancelPeer(id, true)
 		}
@@ -399,6 +395,7 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 		GitHubToken      string              `json:"githubToken"`
 		ClearGitHubToken bool                `json:"clearGitHubToken"`
 		Browser          *browserPreferences `json:"browser,omitempty"`
+		PreviewLimitMB   *int                `json:"previewLimitMB,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -408,6 +405,10 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 			reply(w, nil, err)
 			return
 		}
+	}
+	if req.PreviewLimitMB != nil && (*req.PreviewLimitMB < 0 || *req.PreviewLimitMB > maxPreviewMB) {
+		reply(w, nil, errors.New("enter a preview limit between 0 and 50 MB"))
+		return
 	}
 	req.Name, req.RelayAddress = strings.TrimSpace(req.Name), strings.TrimSpace(req.RelayAddress)
 	req.RelayPassword = strings.TrimSpace(req.RelayPassword)
@@ -434,6 +435,9 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 	old := a.store.snapshot()
 	err = a.store.update(func(cfg *settings) error {
 		cfg.Name, cfg.ReceiveDir = req.Name, req.ReceiveDir
+		if req.PreviewLimitMB != nil {
+			cfg.PreviewLimitMB = req.PreviewLimitMB
+		}
 		if req.Browser != nil {
 			cfg.Browser.Homes = req.Browser.Homes
 			for id, preference := range req.Browser.Volumes {
@@ -524,7 +528,8 @@ func (a *api) list(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	var result listing
-	err := a.links.call(ctx, r.PathValue("id"), "list", req, &result)
+	peer := r.PathValue("id")
+	err := a.jobs.callReadPeer(ctx, peer, "list", req, &result)
 	reply(w, result, err)
 }
 
@@ -536,7 +541,8 @@ func (a *api) resolveFolder(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	var result folderLocation
-	err := a.links.call(ctx, r.PathValue("id"), "resolve-folder", path, &result)
+	peer := r.PathValue("id")
+	err := a.jobs.callReadPeer(ctx, peer, "resolve-folder", path, &result)
 	reply(w, result, err)
 }
 
@@ -547,7 +553,7 @@ func (a *api) editBrowser(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	err := a.links.call(ctx, r.PathValue("id"), "browse-edit", req, nil)
+	err := a.jobs.callReadPeer(ctx, r.PathValue("id"), "browse-edit", req, nil)
 	reply(w, nil, err)
 }
 

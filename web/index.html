@@ -116,8 +116,7 @@
   <dialog id="access-dialog">
     <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="access-peer"></p>
-    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files without a prompt.</small></span></label>
-    <label class="check access-check"><input id="access-browse" type="checkbox"><span><strong>Manage browsing</strong><small>Let this device change the shared Home and hidden paths. Requires Full read access.</small></span></label>
+    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, preview, fetch, and request copies of readable local files. It can also change the shared Home and hidden paths that other peers see.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
     <label for="direct-address">Direct address</label>
     <input id="direct-address" placeholder="device.example.net:41773" spellcheck="false">
@@ -163,12 +162,23 @@
     </div>
   </dialog>
 
+  <dialog id="file-preview-dialog" class="file-preview-dialog" aria-labelledby="file-preview-title">
+    <div class="dialog-head"><h2 id="file-preview-title">File preview</h2><button type="button" class="icon-button close" aria-label="Close preview">×</button></div>
+    <p id="file-preview-message" role="status"></p>
+    <pre id="file-preview-text" tabindex="0" hidden></pre>
+    <img id="file-preview-image" alt="" hidden>
+    <div class="dialog-actions"><button type="button" class="button secondary" id="file-preview-more" hidden>Show more</button><button type="button" class="button secondary close">Close</button></div>
+  </dialog>
+
   <dialog id="settings-dialog">
     <div class="dialog-head"><h2>Settings</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <label for="device-name">Device name</label>
     <input id="device-name" maxlength="100">
     <label for="receive-dir">Receive folder</label>
     <input id="receive-dir" spellcheck="false">
+    <label for="preview-size-limit">Preview size limit (MB)</label>
+    <input id="preview-size-limit" type="number" min="0" max="50" step="1" required aria-describedby="preview-size-note">
+    <p id="preview-size-note" class="muted">Previews open files under this size. Set 0 to turn off previews on this dashboard.</p>
     <div class="settings-divider">
       <h3>Croc relay</h3>
       <p>Used when two paired devices can’t connect directly.</p>

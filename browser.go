@@ -31,8 +31,9 @@ type browserPreferences struct {
 }
 
 type browserProfile struct {
-	Home      string `json:"home,omitempty"`
-	CanManage bool   `json:"canManage"`
+	Home       string `json:"home,omitempty"`
+	CanManage  bool   `json:"canManage"`
+	CanPreview bool   `json:"canPreview,omitempty"`
 }
 
 type browserEdit struct {
@@ -43,13 +44,8 @@ type browserEdit struct {
 const maxBrowserPaths = 4096
 
 func (s *store) editBrowser(ctx context.Context, requester string, tree fileTree, req browserEdit) error {
-	canManage := func(cfg settings) bool {
-		p := cfg.Peers[requester]
-		return p.Read && p.ManageBrowsing
-	}
-	denied := errors.New("the sharing device must grant Full read access and Manage browsing")
-	if !canManage(s.snapshot()) {
-		return denied
+	if !s.snapshot().Peers[requester].Read {
+		return errPreviewDenied
 	}
 	var path string
 	if req.Action != "reset-home" {
@@ -84,8 +80,8 @@ func (s *store) editBrowser(ctx context.Context, requester string, tree fileTree
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !canManage(*cfg) {
-			return denied
+		if !cfg.Peers[requester].Read {
+			return errPreviewDenied
 		}
 		browser := &cfg.Browser
 		switch req.Action {

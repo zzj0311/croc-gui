@@ -22,9 +22,11 @@ Inactive partials expire seven days after the last attempt stops. Use **Transfer
 
 To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
 
-Remote files opens at the sharing device’s account home until it has a shared Home. On the sharing device, grant **Manage browsing** under **Manage access** to let a paired dashboard use **Set as Home** and change the visibility of files, folders, or volumes. Every peer with **Full read access** uses the saved layout. Turn on **Show hidden** to show hidden entries. Hidden locations remain reachable by path.
+Remote files opens at the sharing device’s account home until it has a shared Home. **Full read access** also lets a paired peer use **Set as Home** and change which files, folders, or volumes appear to everyone browsing the device. Turn on **Show hidden** to see hidden entries. Hidden locations remain reachable by path.
 
 Use **Find**, `Ctrl+F`, or `Cmd+F` to search names in the current folder or Volumes view, including entries beyond the first page. Use the breadcrumb to enter an absolute folder path or `~`, or select **Volumes** to browse a drive root.
+
+Choose **Preview** or press **Space** on a focused file row or a single visible checked file. **Escape** closes the preview. The dashboard supports UTF-8 and UTF-16 text, PNG, JPEG, GIF, and WebP from updated peers. The default limit is under 10 MB. Change the limit in Settings or set it to 0 to disable previews. The viewing companion keeps completed previews privately for up to 30 minutes, and rechecks access and the file on the sharing device before reusing them.
 
 LAN discovery uses mDNS on the local segment. Direct transfers use the companion's TCP connection and temporary croc file-data ports. If the receiver cannot reach the sender's file-data ports, an up-to-date receiver can host the ports and let the sender connect outbound. This supports one-way paths such as WSL behind NAT. If neither direction works, Croc GUI can use the configured relay. Use the private-network firewall rules for the two executables on Windows.
 

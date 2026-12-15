@@ -268,11 +268,10 @@ func TestSharedBrowseLayoutSurvivesRestartAndNewPairing(t *testing.T) {
 		}
 	}
 	setHome := browserEdit{Action: "set-home", Item: &folderRef}
-	if _, err := request(editor.id, "browse-edit", setHome); err == nil {
-		t.Fatal("Full read access alone allowed changing Home")
+	if _, err := request(reader.id, "browse-edit", setHome); err == nil {
+		t.Fatal("an unpaired device could change Home")
 	}
-	access(`{"read":true,"manageBrowsing":true}`)
-	access(`{"read":true}`) // A legacy dashboard leaves the grant unspecified.
+	access(`{"read":true,"manageBrowsing":false}`) // The retired flag is accepted and ignored.
 	if _, err := request(editor.id, "browse-edit", browserEdit{Action: "set-home", Item: &hiddenRef}); err == nil {
 		t.Fatal("a regular file was accepted as Home")
 	}
@@ -292,7 +291,7 @@ func TestSharedBrowseLayoutSurvivesRestartAndNewPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := got.(listing)
-	if page.Browser == nil || page.Browser.CanManage || filepath.Base(page.Browser.Home) != filepath.Base(folder) || len(page.Entries) != 0 {
+	if page.Browser == nil || !page.Browser.CanManage || !page.Browser.CanPreview || filepath.Base(page.Browser.Home) != filepath.Base(folder) || len(page.Entries) != 0 {
 		t.Fatalf("unexpected default layout for the new peer: %+v", page)
 	}
 	got, err = request(reader.id, "list", listRequest{fileRef: parentRef, ShowHidden: true})
@@ -312,8 +311,8 @@ func TestSharedBrowseLayoutSurvivesRestartAndNewPairing(t *testing.T) {
 	if _, err := request(reader.id, "resolve-folder", page.Browser.Home); err == nil {
 		t.Fatal("an unavailable Home was resolved")
 	}
-	if _, err := request(reader.id, "browse-edit", browserEdit{Action: "reset-home"}); err == nil {
-		t.Fatal("a newly paired reader reset the shared Home")
+	if _, err := request(reader.id, "browse-edit", browserEdit{Action: "reset-home"}); err != nil {
+		t.Fatalf("a newly paired reader could not reset the shared Home: %v", err)
 	}
 	if _, err := request(editor.id, "browse-edit", browserEdit{Action: "show", Item: &hiddenRef}); err != nil {
 		t.Fatal(err)
@@ -322,9 +321,6 @@ func TestSharedBrowseLayoutSurvivesRestartAndNewPairing(t *testing.T) {
 		t.Fatalf("could not restore the account Home: %v", err)
 	}
 	access(`{"read":false,"manageBrowsing":true}`)
-	if host.snapshot().Peers[editor.id].ManageBrowsing {
-		t.Fatal("Manage browsing survived loss of Full read access")
-	}
 	if _, err := request(editor.id, "browse-edit", setHome); err == nil {
 		t.Fatal("a revoked editor could change Home")
 	}
@@ -400,9 +396,6 @@ func TestBrowseVolumeVisibilityCanReturnToAutomatic(t *testing.T) {
 		}
 	}
 	if err := host.update(func(cfg *settings) error {
-		p := cfg.Peers[editor.id]
-		p.ManageBrowsing = true
-		cfg.Peers[editor.id] = p
 		cfg.Browser.Volumes[ref.Volume] = "hide"
 		return nil
 	}); err != nil {

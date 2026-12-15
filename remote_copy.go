@@ -268,7 +268,7 @@ func (m *jobs) monitorCopy(j *job, req copyRequest) {
 		}
 		ctx, cancel := context.WithTimeout(j.ctx, 8*time.Second)
 		var progress copyProgress
-		err := m.links.call(ctx, j.Peer, method, body, &progress)
+		err := m.callReadPeer(ctx, j.Peer, method, body, &progress)
 		cancel()
 		if m.recordCopyProgress(j, progress, err) {
 			return

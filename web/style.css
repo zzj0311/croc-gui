@@ -104,6 +104,11 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .file-name { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
 .file-table .file-actions { width: 1%; text-align: right; white-space: nowrap; }
 .file-actions button + button { margin-left: 10px; }
+.file-table tr[data-preview-file]:focus-visible { outline: 2px solid var(--focus, #50764f); outline-offset: -2px; }
+.file-preview-dialog { width: min(880px, calc(100% - 28px)); }
+.file-preview-dialog h2 { overflow-wrap: anywhere; }
+.file-preview-dialog pre { max-height: 58vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
+.file-preview-dialog img { display: block; width: auto; height: auto; max-width: 100%; max-height: 63vh; object-fit: contain; margin: 12px auto 0; }
 .hidden-path-label { color: var(--muted); font-size: .72rem; }
 .file-icon { color: #748476; flex: none; font-size: .99rem; }
 .load-more { margin: 11px 17px; }

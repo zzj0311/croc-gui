@@ -18,6 +18,7 @@ const state = {
   browseProfile: null, browseQuery: "", showHidden: false,
 };
 let findTimer;
+let activePreview;
 const volumeOrder = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});
 const browserPlatforms = ["windows", "linux", "darwin"];
 const terminal = new Set(["complete", "failed", "cancelled"]);
@@ -233,6 +234,8 @@ async function refreshState() {
   if (!previous || before?.id !== after?.id || before?.paired !== after?.paired || online(before) !== online(after)) {
     if (state.volume || state.browsePlatform) await loadFolder();
     else await openPeerBrowser();
+  } else if (previous?.config.previewLimitMB !== data.config.previewLimitMB) {
+    renderBrowser();
   } else {
     updateFetchButton();
   }
@@ -525,6 +528,7 @@ function renderFiles(panel, entries, volumes) {
   const table = node("table", volumes ? "file-table volume-table" : "file-table");
   const heading = node("tr");
   const canManage = state.browseProfile?.canManage;
+  const canPreview = !volumes && state.browseProfile?.canPreview && state.data.config.previewLimitMB > 0;
   const selectAll = node("input");
   selectAll.type = "checkbox";
   selectAll.setAttribute("aria-label", "Select all displayed files and folders");
@@ -573,8 +577,8 @@ function renderFiles(panel, entries, volumes) {
     } else header.textContent = label;
     heading.append(header);
   }
-  if (canManage) {
-    const actions = node("th", "file-actions", "Visibility");
+  if (canManage || canPreview) {
+    const actions = node("th", "file-actions", canPreview ? "Actions" : "Visibility");
     actions.scope = "col";
     heading.append(actions);
   }
@@ -584,6 +588,14 @@ function renderFiles(panel, entries, volumes) {
   const body = node("tbody");
   for (const item of entries) {
     const row = node("tr");
+    const previewable = canPreview && !item.folder && item.size < state.data.config.previewLimitMB * 1000000;
+    if (previewable) {
+      row.tabIndex = 0;
+      row.dataset.previewFile = item.name;
+      row.addEventListener("click", (event) => {
+        if (!event.target.closest("button, input, a")) row.focus();
+      });
+    }
     const check = node("td");
     if (!volumes) {
       const input = node("input");
@@ -619,17 +631,27 @@ function renderFiles(panel, entries, volumes) {
     if (volumes) row.append(name);
     else row.append(check, name, node("td", "size", item.folder ? "—" : byteText(item.size)),
       node("td", "date", modified));
-    if (canManage) {
+    if (canManage || canPreview) {
       const ref = volumes ? {volume: item.id, path: []} : {volume: state.volume.id, path: [...state.path, item.name]};
       const actions = node("td", "file-actions");
-      const label = item.hidden ? "Show" : "Hide";
-      const change = button(label, "text-button", (event) => applyBrowserEdit(label.toLowerCase(), ref, event.currentTarget));
-      change.setAttribute("aria-label", label + " " + item.name);
-      actions.append(change);
-      if (volumes && item.visibility && item.visibility !== "auto") {
-        const automatic = button("Automatic", "text-button", (event) => applyBrowserEdit("auto", ref, event.currentTarget));
-        automatic.setAttribute("aria-label", "Use automatic visibility for " + item.name);
-        actions.append(automatic);
+      if (canPreview && !item.folder) {
+        const preview = button("Preview", "text-button", (event) => openFilePreview(item, event.currentTarget));
+        preview.setAttribute("aria-label", "Preview " + item.name);
+        preview.disabled = !previewable;
+        if (!previewable) preview.title = "This file exceeds your preview size limit";
+        preview.setAttribute("aria-keyshortcuts", "Space");
+        actions.append(preview);
+      }
+      if (canManage) {
+        const label = item.hidden ? "Show" : "Hide";
+        const change = button(label, "text-button", (event) => applyBrowserEdit(label.toLowerCase(), ref, event.currentTarget));
+        change.setAttribute("aria-label", label + " " + item.name);
+        actions.append(change);
+        if (volumes && item.visibility && item.visibility !== "auto") {
+          const automatic = button("Automatic", "text-button", (event) => applyBrowserEdit("auto", ref, event.currentTarget));
+          automatic.setAttribute("aria-label", "Use automatic visibility for " + item.name);
+          actions.append(automatic);
+        }
       }
       row.append(actions);
     }
@@ -638,6 +660,98 @@ function renderFiles(panel, entries, volumes) {
   table.append(body);
   scroll.append(table);
   panel.append(scroll);
+}
+
+function previewFromKey(event) {
+  if (event.defaultPrevented || event.repeat || event.key !== " " || event.ctrlKey || event.metaKey ||
+      event.altKey || event.shiftKey || event.target.closest?.("input, textarea, select, button, a, summary, [contenteditable]") ||
+      !state.browseProfile?.canPreview || !state.volume || !state.data?.config.previewLimitMB) return false;
+  const row = event.target.closest?.("[data-preview-file]");
+  const entries = state.browser?.entries || [];
+  const matches = row ? entries.filter((item) => item.name === row.dataset.previewFile)
+    : entries.filter((item) => !item.folder && state.selected.has(item.name));
+  if (matches.length !== 1 || matches[0].size >= state.data.config.previewLimitMB * 1000000) return false;
+  event.preventDefault();
+  openFilePreview(matches[0], row);
+  return true;
+}
+
+function closePreviewData() {
+  const preview = activePreview;
+  if (!preview) return;
+  activePreview = null;
+  preview.abort.abort();
+  if (preview.url) URL.revokeObjectURL(preview.url);
+  const image = byId("file-preview-image");
+  image.removeAttribute("src");
+  image.hidden = true;
+  const content = byId("file-preview-text");
+  content.textContent = "";
+  content.hidden = true;
+  const more = byId("file-preview-more");
+  more.onclick = null;
+  more.hidden = true;
+  if (preview.trigger?.isConnected) preview.trigger.focus();
+}
+
+async function openFilePreview(item, trigger) {
+  const peer = selectedPeer();
+  const dialog = byId("file-preview-dialog");
+  if (!online(peer) || !state.volume || dialog.open) return;
+  closePreviewData();
+  const preview = {abort: new AbortController(), trigger};
+  activePreview = preview;
+  const ref = {volume: state.volume.id, path: [...state.path, item.name]};
+  const message = byId("file-preview-message");
+  byId("file-preview-title").textContent = item.name;
+  message.textContent = "Opening preview…";
+  message.hidden = false;
+  dialog.showModal();
+  try {
+    const response = await fetch("/api/peer/" + peer.id + "/file-preview", {
+      method: "POST", headers: {Authorization: "Bearer " + token, "Content-Type": "application/json"},
+      body: JSON.stringify(ref), signal: preview.abort.signal,
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.error || "Could not open the preview.");
+    }
+    const media = response.headers.get("content-type") || "";
+    const bytes = await response.arrayBuffer();
+    if (activePreview !== preview || !dialog.open) return;
+    if (media.startsWith("image/")) {
+      const image = byId("file-preview-image");
+      preview.url = URL.createObjectURL(new Blob([bytes], {type: media}));
+      image.alt = item.name;
+      image.src = preview.url;
+      image.hidden = false;
+    } else {
+      renderPreviewText(bytes, media);
+    }
+    message.hidden = true;
+  } catch (error) {
+    if (activePreview === preview && dialog.open && error.name !== "AbortError") message.textContent = error.message;
+  }
+}
+
+function renderPreviewText(buffer, media) {
+  const charset = media.split("charset=")[1] || "utf-8";
+  const content = byId("file-preview-text");
+  const more = byId("file-preview-more");
+  const data = new Uint8Array(buffer);
+  const decoder = new TextDecoder(charset);
+  let offset = 0;
+  function reveal() {
+    const end = Math.min(offset + 65536, data.length);
+    content.append(decoder.decode(data.subarray(offset, end), {stream: end < data.length}));
+    offset = end;
+    more.hidden = end === data.length;
+    if (more.hidden && document.activeElement === more) content.focus();
+  }
+  content.hidden = false;
+  more.onclick = reveal;
+  reveal();
+  if (!content.textContent) content.textContent = "Empty file";
 }
 
 function renderTransfers() {
@@ -870,8 +984,6 @@ function openAccess() {
   state.accessPeer = peer.id;
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
-  byId("access-browse").checked = peer.read && !!peer.manageBrowsing;
-  byId("access-browse").disabled = !peer.read;
   byId("access-update").checked = peer.update;
   byId("direct-address").value = peer.directAddress || "";
   byId("direct-issue").textContent = peer.directIssue || "";
@@ -885,7 +997,6 @@ async function saveAccess(remove) {
   try {
     await post("peer/" + state.accessPeer, {
       read: byId("access-read").checked, update: byId("access-update").checked, remove,
-      manageBrowsing: byId("access-browse").checked,
       directAddress: byId("direct-address").value,
     });
     byId("access-dialog").close();
@@ -1057,6 +1168,7 @@ function openSettings() {
   const config = state.data.config;
   byId("device-name").value = config.name;
   byId("receive-dir").value = config.receiveDir;
+  byId("preview-size-limit").value = config.previewLimitMB;
   byId("relay-address").value = config.relayAddress;
   byId("relay-password").value = "";
   byId("relay-password").placeholder = config.hasRelayPassword ? "Saved password" : "Use relay default";
@@ -1110,11 +1222,14 @@ async function saveSettings(test) {
 }
 
 function settingsInput() {
+  const preview = byId("preview-size-limit");
+  if (!preview.checkValidity()) throw new Error("Enter a preview size limit between 0 and 50 MB.");
   return {
     name: byId("device-name").value, receiveDir: byId("receive-dir").value,
     relayAddress: byId("relay-address").value, relayPassword: byId("relay-password").value,
     clearPassword: byId("clear-password").checked, autoStart: byId("auto-start").checked,
     askPairing: byId("pairing-mode").value === "ask",
+    previewLimitMB: preview.valueAsNumber,
     githubToken: byId("github-token").value, clearGitHubToken: byId("clear-github-token").checked,
   };
 }
@@ -1287,11 +1402,6 @@ byId("copy-invite").addEventListener("click", async () => {
   }
 });
 byId("access-open").addEventListener("click", openAccess);
-byId("access-read").addEventListener("change", (event) => {
-  const edit = byId("access-browse");
-  edit.disabled = !event.currentTarget.checked;
-  if (edit.disabled) edit.checked = false;
-});
 byId("add-my-peers").addEventListener("click", openEnrollment);
 byId("enroll-save").addEventListener("click", sendEnrollment);
 byId("pair-request").addEventListener("click", () => {
@@ -1389,6 +1499,7 @@ byId("go-path").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]") || !online(selectedPeer())) return;
+  if (previewFromKey(event)) return;
   if (state.browseProfile && (event.ctrlKey || event.metaKey) && !event.altKey &&
       !event.shiftKey && event.key.toLowerCase() === "f") {
     event.preventDefault();
@@ -1406,6 +1517,21 @@ document.addEventListener("keydown", (event) => {
     if (state.path.length) goFolder(state.volume, state.path.slice(0, -1));
     else goFolder(null, []);
   }
+});
+byId("file-preview-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  event.currentTarget.close();
+  closePreviewData();
+});
+byId("file-preview-dialog").addEventListener("close", (event) => {
+  if (!event.currentTarget.open) closePreviewData();
+});
+byId("file-preview-image").addEventListener("error", (event) => {
+  if (!activePreview?.url || event.currentTarget.src !== activePreview.url) return;
+  event.currentTarget.hidden = true;
+  const message = byId("file-preview-message");
+  message.textContent = "This image could not be displayed.";
+  message.hidden = false;
 });
 byId("fetch").addEventListener("click", fetchSelection);
 async function pickFiles(folder) {

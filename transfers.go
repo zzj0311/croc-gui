@@ -124,9 +124,15 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 			return nil, errors.New("full read access was revoked")
 		}
 		if err == nil {
-			list.Browser = &browserProfile{Home: cfg.Browser.Home, CanManage: current.ManageBrowsing}
+			list.Browser = &browserProfile{Home: cfg.Browser.Home, CanManage: true, CanPreview: true}
 		}
 		return list, err
+	case "preview-info", "preview-chunk":
+		var req previewRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, errors.New("invalid preview request")
+		}
+		return m.previewRead(s.peer, method, req)
 	case "browse-edit":
 		var req browserEdit
 		if err := json.Unmarshal(body, &req); err != nil {
