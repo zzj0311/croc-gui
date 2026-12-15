@@ -21,6 +21,12 @@ type peerUpdatePackage struct {
 }
 
 func (a *api) cachedPeerUpdate(ctx context.Context, info remoteUpdateInfo, expected string) (updateView, peerUpdatePackage, error) {
+	token := a.store.snapshot().GitHubToken
+	release, err := latestRelease(ctx, token)
+	return a.cachedPeerRelease(ctx, info, expected, token, release, err)
+}
+
+func (a *api) cachedPeerRelease(ctx context.Context, info remoteUpdateInfo, expected, token string, release githubRelease, lookupErr error) (updateView, peerUpdatePackage, error) {
 	view := updateView{Installed: info.Installed}
 	if !validUpdatePlatform(info.Platform) {
 		return view, peerUpdatePackage{}, errors.New("the device reported an unsupported update platform")
@@ -29,12 +35,10 @@ func (a *api) cachedPeerUpdate(ctx context.Context, info remoteUpdateInfo, expec
 		return view, peerUpdatePackage{}, errors.New("the device did not report a stable installed version")
 	}
 	dir := filepath.Join(a.store.dir, "update-cache", info.Platform)
-	token := a.store.snapshot().GitHubToken
-	release, err := latestRelease(ctx, token)
-	if err != nil {
+	if lookupErr != nil {
 		cached := findCachedUpdate(dir, info)
 		if cached.version == "" {
-			return view, peerUpdatePackage{}, err
+			return view, peerUpdatePackage{}, lookupErr
 		}
 		view.Latest = cached.version
 		if expected != "" && cached.version != expected {

@@ -21,6 +21,7 @@ type remoteUpdateInfo struct {
 	Installed string `json:"installed"`
 	Allowed   bool   `json:"allowed"`
 	Platform  string `json:"platform,omitempty"`
+	Busy      bool   `json:"busy,omitempty"`
 }
 
 func (a *api) handlePeerRPC(s *session, method string, body json.RawMessage) (any, error) {
@@ -51,7 +52,10 @@ func (a *api) handlePeerRPC(s *session, method string, body json.RawMessage) (an
 		return nil, errors.New("invalid remote update request")
 	}
 	if method == "update-info" {
-		return remoteUpdateInfo{Installed: releaseinfo.Version, Allowed: p.Update, Platform: packageLabel()}, nil
+		a.jobs.mu.Lock()
+		busy := p.Update && a.jobs.updateReadyLocked() != nil
+		a.jobs.mu.Unlock()
+		return remoteUpdateInfo{Installed: releaseinfo.Version, Allowed: p.Update, Platform: packageLabel(), Busy: busy}, nil
 	}
 	if !p.Update {
 		return nil, errRemoteUpdateDenied
@@ -103,44 +107,95 @@ func (a *api) requestPeerUpdate(w http.ResponseWriter, r *http.Request) {
 	defer a.peerUpdates.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), peerPackageTimeout)
 	defer cancel()
-	peer := r.PathValue("id")
-	var info remoteUpdateInfo
-	probe, stop := context.WithTimeout(ctx, 8*time.Second)
-	err := a.links.call(probe, peer, "update-info", nil, &info)
-	stop()
-	if err != nil {
-		reply(w, nil, err)
-		return
-	}
-	if !info.Allowed {
-		reply(w, nil, errRemoteUpdateDenied)
-		return
-	}
-	if info.Platform == "" {
-		var result updateView
-		legacy, stop := context.WithTimeout(ctx, remoteUpdateTimeout+10*time.Second)
-		err := a.links.call(legacy, peer, "update-install", nil, &result)
-		stop()
-		reply(w, result, err)
-		return
-	}
-	view, pkg, err := a.cachedPeerUpdate(ctx, info, req.Version)
+	view, err := a.updatePeer(ctx, r.PathValue("id"), func(ctx context.Context, info remoteUpdateInfo) (updateView, peerUpdatePackage, error) {
+		return a.cachedPeerUpdate(ctx, info, req.Version)
+	}, nil)
 	if errors.Is(err, errUpdateSelectionChanged) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "latest": view.Latest})
 		return
 	}
-	if err == nil && view.Available {
-		var id string
-		id, err = a.jobs.deliverUpdate(ctx, peer, pkg)
-		if err == nil {
-			install, stop := context.WithTimeout(ctx, 45*time.Second)
-			err = a.links.call(install, peer, "update-install-cached", id, nil)
-			stop()
-		}
-	}
 	reply(w, view, err)
+}
+
+type peerUpdateResolver func(context.Context, remoteUpdateInfo) (updateView, peerUpdatePackage, error)
+
+func (a *api) probePeerUpdate(ctx context.Context, peer string) (remoteUpdateInfo, error) {
+	probe, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	var info remoteUpdateInfo
+	err := a.links.call(probe, peer, "update-info", nil, &info)
+	return info, err
+}
+
+func (a *api) updatePeer(ctx context.Context, peer string, resolve peerUpdateResolver, report func(string, remoteUpdateInfo, string)) (updateView, error) {
+	info, err := a.probePeerUpdate(ctx, peer)
+	if err != nil {
+		return updateView{}, err
+	}
+	switch {
+	case !info.Allowed:
+		return updateView{}, errRemoteUpdateDenied
+	case info.Busy:
+		return updateView{}, errUpdateTransfersActive
+	}
+	if info.Platform == "" {
+		var result updateView
+		if report != nil {
+			report("installing", info, "")
+		}
+		legacy, stop := context.WithTimeout(ctx, remoteUpdateTimeout+10*time.Second)
+		defer stop()
+		err := a.links.call(legacy, peer, "update-install", nil, &result)
+		return result, err
+	}
+	if report != nil {
+		report("preparing", info, "")
+	}
+	view, pkg, err := resolve(ctx, info)
+	if err != nil || !view.Available {
+		return view, err
+	}
+	// A busy target or a revoked grant can change while GitHub is downloading.
+	platform := info.Platform
+	info, err = a.probePeerUpdate(ctx, peer)
+	if err != nil {
+		return view, err
+	}
+	switch {
+	case !info.Allowed:
+		return view, errRemoteUpdateDenied
+	case info.Busy:
+		return view, errUpdateTransfersActive
+	case info.Platform != platform:
+		return view, errors.New("the device's update platform changed")
+	}
+	if _, ok := stableVersion(info.Installed); !ok {
+		return view, errors.New("the device did not report a stable installed version")
+	}
+	if !newerRelease(info.Installed, view.Latest) {
+		view.Installed, view.Available = info.Installed, false
+		return view, nil
+	}
+	if report != nil {
+		report("sending", info, view.Latest)
+	}
+	id, err := a.jobs.deliverUpdate(ctx, peer, pkg)
+	if err != nil {
+		return view, err
+	}
+	if report != nil {
+		report("installing", info, view.Latest)
+	}
+	install, stop := context.WithTimeout(ctx, 45*time.Second)
+	defer stop()
+	err = a.links.call(install, peer, "update-install-cached", id, nil)
+	if err != nil && report != nil && !errors.As(err, new(peerError)) {
+		// The restart may have closed control after the installer committed.
+		return view, errUpdateRestartUnknown
+	}
+	return view, err
 }
 
 func (m *jobs) deliverUpdate(ctx context.Context, peer string, pkg peerUpdatePackage) (string, error) {

@@ -37,6 +37,12 @@ small, .muted { color: var(--muted); font-size: .79rem; }
 .sidebar-add span { font-size: 1rem; margin-right: 5px; }
 .rail-heading { padding: 0 7px 9px; display: flex; justify-content: space-between; color: #acc1b0; font-size: .76rem; }
 .rail-heading h2 { font-size: .79rem; }
+.device-update-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 7px; }
+.device-update-actions .button { color: #eef5eb; background: #274135; border-color: #385447; }
+.device-update-actions .button:hover:not(:disabled) { background: #325342; }
+.batch-update-peers { list-style: none; margin: 10px 0 0; padding: 0; }
+.batch-update-peers li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.batch-update-peers small { flex-basis: 100%; overflow-wrap: anywhere; }
 .devices { display: grid; gap: 4px; overflow: auto; align-content: start; flex: 1; margin: 0 -2px; padding: 2px; }
 .device { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: center; gap: 9px; background: transparent; border: 1px solid transparent; color: inherit; padding: 8px 7px; width: 100%; border-radius: 9px; text-align: left; }
 .device:hover, .device.drag-over { background: #2d493a; }
@@ -149,6 +155,7 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; accent-colo
   .sidebar { height: auto; position: static; display: grid; grid-template-columns: 1fr auto; gap: 11px; padding: 13px; }
   .sidebar-add { margin: 0; }
   .rail-heading { grid-column: 1 / -1; padding: 1px 0; }
+  .device-update-actions { grid-column: 1 / -1; padding: 0; }
   .devices { grid-column: 1 / -1; display: flex; overflow-x: auto; }
   .device { width: 143px; flex: none; }
   .local { grid-column: 1 / -1; margin-top: 0; padding-top: 8px; }

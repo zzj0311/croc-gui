@@ -11,6 +11,7 @@ import (
 )
 
 const directReceiveSetupTimeout = 25 * time.Second
+const directHandoffSetupTimeout = 45 * time.Second
 
 const (
 	destinationDataIssue = "Destination file-data TCP ports unreachable"
@@ -74,7 +75,11 @@ func (m *jobs) prepareDirectReceive(s *session, req jobRequest) (directReceiveEn
 		job:                   req.ID, address: net.JoinHostPort(host, strconv.Itoa(controlPort)), ctx: ctx, cancel: cancel,
 	}
 	m.directReceives[key] = prepared
-	prepared.expiry = time.AfterFunc(directReceiveSetupTimeout, func() {
+	timeout := directReceiveSetupTimeout
+	if req.PrepareHandoff {
+		timeout = directHandoffSetupTimeout
+	}
+	prepared.expiry = time.AfterFunc(timeout, func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.directReceives[key] == prepared {

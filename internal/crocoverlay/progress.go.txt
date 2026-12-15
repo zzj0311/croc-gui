@@ -2,6 +2,7 @@ package croc
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,6 +13,16 @@ import (
 
 	"github.com/schollz/croc/v11/src/utils"
 )
+
+func (c *Client) guiReportTransportError(err *error) {
+	if c.guiProgress == nil || *err == nil {
+		return
+	}
+	var network *net.OpError
+	if isTransferDisconnectError(*err) || errors.Is(*err, ErrRelayConnection) || errors.As(*err, &network) {
+		fmt.Fprintln(os.Stdout, "\nCROCGUI_TRANSPORT_FAILED")
+	}
+}
 
 func (c *Client) guiVerifyResume() error {
 	if c.guiResumeVerified || os.Getenv("CROC_GUI_VERIFY_RESUME") != "1" {

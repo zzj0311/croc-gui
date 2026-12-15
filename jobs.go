@@ -54,6 +54,7 @@ type job struct {
 	requestedBy   string
 	copyRetryFrom string
 	copyAccepted  bool
+	copyConfirmed time.Time
 	copyCancel    bool
 	updatePackage *peerUpdatePackage
 	sendDone      chan struct{}
@@ -85,6 +86,9 @@ type jobs struct {
 	directReceives map[remoteKey]*directReceive
 	savedStages    map[string]*retainedReceive
 	closing        bool
+	sleepChanged   chan struct{}
+	sleepDone      chan struct{}
+	sleepStatus    string
 }
 
 func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
@@ -93,12 +97,14 @@ func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 		items: make(map[string]*job), remote: make(map[remoteKey]*job), copies: make(map[remoteKey]copyRecord),
 		savedStages:    make(map[string]*retainedReceive),
 		directReceives: make(map[remoteKey]*directReceive),
+		sleepChanged:   make(chan struct{}, 1), sleepDone: make(chan struct{}),
 	}
 	m.restoreReceives()
 	_, _ = m.cleanRetained(time.Now(), false)
 	pruneUpdateDownloads(s.dir, time.Now())
 	m.restoreJobs(time.Now())
 	go m.reap()
+	go m.keepAwake(acquireSleepInhibitor)
 	return m
 }
 
@@ -134,6 +140,7 @@ func (m *jobs) newLocked(peerID, kind, name, state string) (*job, error) {
 		updated: now,
 	}
 	m.items[id] = j
+	m.wakeChangedLocked()
 	return j, nil
 }
 
@@ -164,7 +171,7 @@ func (m *jobs) connectTransfer(j *job, via route, fellBack bool) {
 	if !terminal(j.State) && j.ctx.Err() == nil {
 		j.State, j.Route, j.Percent = "connecting", via, -1
 		j.Transferred, j.Resumed = nil, 0
-		j.transferPath, j.meter = transferPath{FellBack: fellBack, FallbackReason: j.FallbackReason}, payloadMeter{}
+		j.transferPath, j.meter = transferPath{FellBack: fellBack, FallbackReason: j.FallbackReason, RouteNote: j.RouteNote}, payloadMeter{}
 		j.updated = time.Now()
 	}
 }
@@ -201,6 +208,7 @@ func (m *jobs) finishLocked(j *job, err error, destination string) {
 	}
 	j.finished = time.Now()
 	j.cancel()
+	m.wakeChangedLocked()
 	_ = m.persistJobLocked(j)
 }
 
@@ -217,6 +225,7 @@ func (m *jobs) workerLocked(run func()) {
 func (m *jobs) close() {
 	m.mu.Lock()
 	m.closing = true
+	m.wakeChangedLocked()
 	for key, prepared := range m.directReceives {
 		m.discardDirectReceiveLocked(key, prepared)
 	}
@@ -225,6 +234,7 @@ func (m *jobs) close() {
 	}
 	m.mu.Unlock()
 	m.tasks.Wait()
+	<-m.sleepDone
 }
 
 func (m *jobs) reap() {

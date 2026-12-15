@@ -58,23 +58,25 @@ type crocProcess struct {
 }
 
 type crocSpec struct {
-	Binary       string
-	Work         string
-	Code         string
-	Route        route
-	Relay        relayConfig
-	Endpoint     string
-	Port         int
-	Source       string
-	Output       string
-	Progress     func(crocProgress)
-	Path         func(crocPath)
-	NativeP2P    bool
-	Transport    func(string)
-	VerifyResume bool
+	Binary        string
+	Work          string
+	Code          string
+	Route         route
+	Relay         relayConfig
+	Endpoint      string
+	Port          int
+	Source        string
+	Output        string
+	Progress      func(crocProgress)
+	Path          func(crocPath)
+	NativeP2P     bool
+	ManagedDirect bool
+	Transport     func(string)
+	VerifyResume  bool
 }
 
 var errInvalidRetainedPayload = errors.New("saved bytes did not match the source and were discarded; retry to start fresh")
+var errCrocTransport = errors.New("the croc file-data connection was interrupted")
 
 func freshCode() string {
 	return randomID() + "-" + randomID() + "-" + randomID()
@@ -184,6 +186,9 @@ func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess
 	if spec.NativeP2P {
 		cmd.Env = append(cmd.Env, "CROC_GUI_PREFER_P2P=1")
 	}
+	if spec.ManagedDirect {
+		cmd.Env = append(cmd.Env, "CROC_GUI_MANAGE_RECONNECT=1")
+	}
 	// Child output includes transfer invitations. Keep it out of user-visible
 	// errors and logs. Only extract the progress and socket records.
 	p := &crocProcess{done: make(chan struct{})}
@@ -206,6 +211,9 @@ func launchCroc(ctx context.Context, cmd *exec.Cmd, spec crocSpec) (*crocProcess
 				p.err = ctx.Err()
 			} else if exit, ok := err.(*exec.ExitError); ok {
 				p.err = sourceWorkerError(exit)
+				if output != nil && output.transportFailed && !errors.Is(p.err, errSourceChanged) {
+					p.err = errCrocTransport
+				}
 			} else {
 				p.err = errors.New("croc ended before completing the transfer")
 			}
@@ -237,13 +245,14 @@ type crocProgress struct {
 type crocPath struct{ local, remote netip.Addr }
 
 type progressOutput struct {
-	report         func(crocProgress)
-	path           func(crocPath)
-	transport      func(string)
-	line           []byte
-	discard        bool
-	invalidResume  bool
-	verifiedResume bool
+	report          func(crocProgress)
+	path            func(crocPath)
+	transport       func(string)
+	line            []byte
+	discard         bool
+	invalidResume   bool
+	verifiedResume  bool
+	transportFailed bool
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
@@ -270,6 +279,10 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 }
 
 func (o *progressOutput) readLine() {
+	if bytes.Equal(o.line, []byte("CROCGUI_TRANSPORT_FAILED")) {
+		o.transportFailed = true
+		return
+	}
 	if bytes.Equal(o.line, []byte("CROCGUI_RESUME_INVALID")) {
 		o.invalidResume = true
 		return

@@ -14,6 +14,10 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">⇄</span><span>Croc GUI</span></div>
       <button class="button sidebar-add" id="pair-open" type="button"><span aria-hidden="true">＋</span> Pair device</button>
       <div class="rail-heading"><h2>Devices</h2><span id="device-count">0</span></div>
+      <div class="device-update-actions">
+        <button type="button" class="button" id="update-online" disabled>Update online peers</button>
+        <button type="button" class="button" id="update-results" hidden>Update results</button>
+      </div>
       <nav id="devices" class="devices" aria-label="Select device"></nav>
       <div class="local">
         <span class="local-dot" aria-hidden="true"></span>
@@ -139,6 +143,16 @@
     <p id="peer-update-message" class="field-message" role="status"></p>
     <p id="peer-update-progress" class="field-message" hidden></p>
     <div class="dialog-actions"><button type="button" class="button secondary close">Close</button><button type="button" class="button primary" id="peer-update-install" hidden>Install latest and restart</button></div>
+  </dialog>
+
+  <dialog id="batch-update-dialog" aria-labelledby="batch-update-title">
+    <div class="dialog-head"><h2 id="batch-update-title">Online peer updates</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="batch-update-summary" role="status"></p>
+    <ul id="batch-update-peers" class="batch-update-peers"></ul>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary close">Close</button>
+      <button type="button" class="button primary" id="batch-update-retry" hidden>Retry skipped and failed</button>
+    </div>
   </dialog>
 
   <dialog id="settings-dialog">

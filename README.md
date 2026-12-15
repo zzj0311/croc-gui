@@ -51,6 +51,8 @@ To allow a paired computer to trigger an update, select it on the receiving devi
 
 The cache keeps the latest downloaded package per platform. When GitHub is unreachable or rate-limited, the controller can still deliver a verified cached version that is newer than the receiving device. Finish active transfers on the peer before installing.
 
+Choose **Update online peers** in the Devices sidebar to update the currently connected paired devices one at a time. The batch keeps running after the dashboard closes. Open **Update results** to see which devices restarted into the update. Devices with active transfers are skipped and can be retried after their transfers finish.
+
 Interrupted GitHub downloads are kept for up to seven days. Use **Resume download** in Settings or **Update device** to continue. After a restart, Croc GUI waits for you to resume. It checks the release again and verifies the completed archive before installing or sending it.
 
 ## Build

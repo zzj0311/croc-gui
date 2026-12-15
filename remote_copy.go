@@ -303,6 +303,10 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 
 	accepted := j.copyAccepted
 	j.copyAccepted = progress.Accepted
+	if progress.Accepted && !progress.Settled {
+		j.copyConfirmed = time.Now()
+	}
+	m.wakeChangedLocked()
 	j.Route, j.Percent, j.Bytes = progress.Route, progress.Percent, progress.Bytes
 	j.Transferred, j.Resumed = progress.Transferred, progress.Resumed
 	j.transferPath = transferPath{
@@ -312,6 +316,7 @@ func (m *jobs) recordCopyProgress(j *job, progress copyProgress, err error) bool
 		PayloadTransport:    progress.PayloadTransport,
 		FallbackReason:      progress.FallbackReason,
 		NativeP2PIssue:      progress.NativeP2PIssue,
+		RouteNote:           progress.RouteNote,
 	}
 	j.meter = payloadMeter{rate: max(0, progress.BytesPerSecond), lastData: time.Now()}
 	if progress.State == "complete" && j.Transferred == nil {

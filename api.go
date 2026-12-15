@@ -33,6 +33,8 @@ type api struct {
 	desktop     *desktopControls
 	update      chan struct{}
 	peerUpdates sync.Mutex
+	batchMu     sync.Mutex
+	batch       *peerUpdateBatch
 	pairing     *pairingManager
 	headless    bool
 }
@@ -72,6 +74,8 @@ type dashboard struct {
 	Pairing         []pairingView    `json:"pairing,omitempty"`
 	SavedPartials   int              `json:"savedPartials"`
 	UpdateDownloads []updateDownload `json:"updateDownloads,omitempty"`
+	PeerUpdateBatch *peerUpdateBatch `json:"peerUpdateBatch,omitempty"`
+	SleepProtection string           `json:"sleepProtection,omitempty"`
 }
 
 func (a *api) handler() http.Handler {
@@ -107,6 +111,7 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("POST /api/update/install", a.installRelease)
 	mux.HandleFunc("GET /api/peer/{id}/update", a.peerUpdateInfo)
 	mux.HandleFunc("POST /api/peer/{id}/update", a.requestPeerUpdate)
+	mux.HandleFunc("POST /api/peer-updates", a.startPeerUpdateBatch)
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
 	mux.HandleFunc("POST /api/peer/{id}/resolve-folder", a.resolveFolder)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
@@ -241,6 +246,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		},
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
 		SavedPartials: a.jobs.savedPartialCount(), UpdateDownloads: partialUpdateViews(a.store.dir),
+		PeerUpdateBatch: a.batchView(), SleepProtection: a.jobs.sleepNotice(),
 	}
 	if a.pairing != nil {
 		data.Pairing = a.pairing.views()

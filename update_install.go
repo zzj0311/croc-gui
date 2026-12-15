@@ -274,13 +274,15 @@ func applyUpdateMode(request string, restart bool) error {
 	return errors.Join(err, restartErr)
 }
 
+var errUpdateTransfersActive = errors.New("wait for active transfers to finish before installing the update")
+
 func (m *jobs) updateReadyLocked() error {
 	if m.closing || m.ctx.Err() != nil {
 		return errors.New("Croc GUI is already closing")
 	}
 	for _, j := range m.items {
 		if !terminal(j.State) || j.running || j.attempt != nil && !j.attempt.finished() {
-			return errors.New("wait for active transfers to finish before installing the update")
+			return errUpdateTransfersActive
 		}
 	}
 	return nil

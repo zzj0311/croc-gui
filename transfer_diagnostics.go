@@ -15,6 +15,7 @@ type transferPath struct {
 	PayloadTransport    string   `json:"payloadTransport,omitempty"`
 	FallbackReason      string   `json:"fallbackReason,omitempty"`
 	NativeP2PIssue      string   `json:"nativeP2PIssue,omitempty"`
+	RouteNote           string   `json:"routeNote,omitempty"`
 }
 
 func (m *jobs) recordTransport(j *job, via route, mode string) {

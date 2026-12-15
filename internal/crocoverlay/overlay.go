@@ -24,6 +24,14 @@ func Write(module, dir string) (string, error) {
 			go c.broadcastOnLocalNetwork(true)
 		}`},
 			{"type Client struct {", "type Client struct {\n\tguiProgress *guiTransferProgress\n\tguiResumeVerified bool"},
+			{"func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, totalNumberFolders int) (err error) {\n\tdefer func() { err = c.redactError(err) }()", `
+func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, totalNumberFolders int) (err error) {
+	defer func() { err = c.redactError(err) }()
+	defer c.guiReportTransportError(&err)`},
+			{"func (c *Client) Receive() (err error) {\n\tdefer func() { err = c.redactError(err) }()", `
+func (c *Client) Receive() (err error) {
+	defer func() { err = c.redactError(err) }()
+	defer c.guiReportTransportError(&err)`},
 			{"\tc = new(Client)", `	c = new(Client)
 	if os.Getenv("CROC_GUI_PROGRESS") == "1" {
 		c.guiProgress = new(guiTransferProgress)
@@ -32,6 +40,10 @@ func Write(module, dir string) (string, error) {
 		c.guiProgress.reconnect = true
 	}
 	c.Options.RoomName = c.nextReconnectRoom`},
+			{"func (c *Client) canRetryTransfer(err error, attempt int) bool {", `func (c *Client) canRetryTransfer(err error, attempt int) bool {
+	if os.Getenv("CROC_GUI_MANAGE_RECONNECT") == "1" {
+		return false
+	}`},
 			{"\tif byteToDo > 0 {", `	if c.guiProgress != nil {
 		c.guiProgress.begin(c.FilesToTransfer, c.FilesToTransferCurrentNum, byteToDo)
 	}

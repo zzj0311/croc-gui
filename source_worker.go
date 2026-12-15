@@ -12,6 +12,7 @@ import (
 )
 
 const sourceChangedExitCode = 42
+const errLegacyCrocExit = "croc ended before completing the transfer"
 
 type sourceRequest struct {
 	State     string
@@ -53,7 +54,7 @@ func sourceWorkerError(err *exec.ExitError) error {
 	if err.ExitCode() == sourceChangedExitCode {
 		return errSourceChanged
 	}
-	return errors.New("croc ended before completing the transfer")
+	return errors.New(errLegacyCrocExit)
 }
 
 func (r sourceRequest) valid() bool {

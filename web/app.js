@@ -181,7 +181,7 @@ function renderHeader() {
     ? "Files and folders go through your croc relay."
     : "Files and folders go directly to this device.";
   byId("local-name").textContent = state.data?.config.name || "This device";
-  byId("local-status").textContent = state.data ? "Running on this device" : "Connecting";
+  byId("local-status").textContent = state.data?.sleepProtection || (state.data ? "Running on this device" : "Connecting");
   byId("settings-open").disabled = !state.data;
   byId("pair-open").disabled = !state.data;
 }
@@ -213,6 +213,7 @@ async function refreshState() {
   state.data = data;
   updatePartialButton();
   renderUpdateDownloads();
+  renderPeerUpdateBatch();
   const pending = (data.pairing || []).filter((request) => request.incoming && request.status === "pending").length;
   byId("pair-open").textContent = pending ? "Pair device (" + pending + ")" : "Pair device";
   if (JSON.stringify(previous?.pairing) !== JSON.stringify(data.pairing)) renderPairRequests();
@@ -578,6 +579,7 @@ function renderTransfers() {
     const destEndpoint = job.kind === "copy" ? destination : receiver ? "This PC" : "Peer";
     label.append(node("small", "payload-path", payloadPathText(job, sourceEndpoint, destEndpoint)));
     if (job.fallbackReason) label.append(node("small", "", job.fallbackReason));
+    if (job.routeNote) label.append(node("small", "", job.routeNote));
     if (job.nativeP2PIssue) label.append(node("small", "", job.nativeP2PIssue));
     if (!terminal.has(job.state)) {
       const progress = node("progress");
@@ -1115,6 +1117,57 @@ function renderUpdateDownloads() {
   }
 }
 
+const batchStatus = {
+  queued: "Queued", preparing: "Preparing package", sending: "Sending package",
+  installing: "Installing", restarting: "Waiting for restart", updated: "Updated",
+  current: "Already current", busy: "Busy", offline: "Offline",
+  "permission-denied": "Permission denied", failed: "Failed", "restart-unconfirmed": "Restart unconfirmed",
+};
+
+function renderPeerUpdateBatch() {
+  const batch = state.data?.peerUpdateBatch;
+  const running = Boolean(batch?.running);
+  const start = byId("update-online");
+  start.disabled = running || !state.data?.devices.some(online);
+  byId("update-results").hidden = !batch;
+  byId("peer-update-open").disabled = running;
+  const retry = byId("batch-update-retry");
+  retry.hidden = running || !batch?.peers.some((peer) => peer.state !== "updated" && peer.state !== "current");
+  const summary = byId("batch-update-summary");
+  summary.textContent = running ? "Updating one device at a time." : batch ? "Update batch finished." : "";
+  const list = byId("batch-update-peers");
+  const rows = (batch?.peers || []).map((peer) => {
+    const row = node("li", "");
+    const status = node("span", "muted", batchStatus[peer.state] || peer.state);
+    row.append(node("strong", "", peer.name), status);
+    const version = peer.version || peer.installed;
+    const download = peer.state === "preparing" && peer.platform ? updateDownload(peer.platform, peer.installed, peer.version) : null;
+    const detail = node("small", "muted");
+    if (download) renderDownloadProgress(detail, download);
+    else detail.textContent = [version, peer.message].filter(Boolean).join(" · ");
+    if (detail.textContent) row.append(detail);
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
+async function startPeerUpdateBatch(retry) {
+  const control = byId(retry ? "batch-update-retry" : "update-online");
+  control.disabled = true;
+  try {
+    const batch = await post("peer-updates", {retry});
+    state.data.peerUpdateBatch = batch;
+    renderPeerUpdateBatch();
+    const dialog = byId("batch-update-dialog");
+    if (!dialog.open) dialog.showModal();
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    control.disabled = false;
+    renderPeerUpdateBatch();
+  }
+}
+
 byId("check-update").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const message = byId("update-message");
@@ -1203,6 +1256,9 @@ byId("copy-target").addEventListener("change", (event) => { byId("copy-confirm")
 byId("access-save").addEventListener("click", () => saveAccess(false));
 byId("peer-update-open").addEventListener("click", openPeerUpdate);
 byId("peer-update-install").addEventListener("click", installPeerUpdate);
+byId("update-online").addEventListener("click", () => startPeerUpdateBatch(false));
+byId("update-results").addEventListener("click", () => byId("batch-update-dialog").showModal());
+byId("batch-update-retry").addEventListener("click", () => startPeerUpdateBatch(true));
 byId("unpair").addEventListener("click", () => saveAccess(true));
 byId("settings-open").addEventListener("click", openSettings);
 byId("browser-settings").addEventListener("toggle", (event) => {
