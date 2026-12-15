@@ -38,7 +38,7 @@ jobs:
             system: windows
           - runner: ubuntu-24.04
             system: linux
-          - runner: macos-15
+          - runner: macos-15-intel
             system: darwin
     runs-on: ${{ matrix.runner }}
     steps:
