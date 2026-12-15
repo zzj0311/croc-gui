@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,12 +218,8 @@ type unreachableEndpoint struct{}
 func (unreachableEndpoint) Network() string { return "tcp" }
 func (unreachableEndpoint) String() string  { return "unreachable" }
 
-func TestDirectDataFailureFallsBackToRelay(t *testing.T) {
-	binary := integrationCroc(t)
-	cfg := testStockRelay(t)
-	a, b := fixtureDevice(t, binary, cfg), fixtureDevice(t, binary, cfg)
-	pairStores(t, a.store, b.store, false)
-	pairStores(t, b.store, a.store, false)
+func connectFixtureOneWay(t *testing.T, a, b testDevice, blockBoth bool) {
+	t.Helper()
 	go func() {
 		c, err := b.links.listener.Accept()
 		if err == nil {
@@ -232,19 +230,55 @@ func TestDirectDataFailureFallsBackToRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if blockBoth {
+		c = brokenDataConn{c}
+	}
 	// The control connection authenticates normally, but the receiving
 	// companion cannot reach the endpoint needed for a direct file transfer.
 	if err := a.links.secure(t.Context(), c, b.store.id, directRoute, true); err != nil {
 		t.Fatal(err)
 	}
 	waitForRoute(t, b, a.store.id, directRoute)
-	a.links.updateRelayWorkers(a.store.snapshot())
-	b.links.updateRelayWorkers(b.store.snapshot())
-	sendFixture(t, a, b, bytes.Repeat([]byte("fallback"), 2500), relayRoute)
-	for _, device := range []testDevice{a, b} {
-		if views := device.jobs.views(); len(views) != 1 || !views[0].FellBack {
-			t.Fatalf("fallback was not recorded in history: %+v", views)
+}
+
+func TestDirectDataFailureFallsBackToRelay(t *testing.T) {
+	binary := integrationCroc(t)
+	for _, older := range []bool{true, false} {
+		name := "both directions blocked"
+		if older {
+			name = "older destination"
 		}
+		t.Run(name, func(t *testing.T) {
+			cfg := testStockRelay(t)
+			a, b := fixtureDevice(t, binary, cfg), fixtureDevice(t, binary, cfg)
+			pairStores(t, a.store, b.store, false)
+			pairStores(t, b.store, a.store, false)
+			if older {
+				b.links.rpc = func(s *session, method string, body json.RawMessage) (any, error) {
+					if method == "prepare-direct-receive" {
+						return nil, errors.New("unsupported peer operation")
+					}
+					return b.jobs.handleRPC(s, method, body)
+				}
+			}
+			connectFixtureOneWay(t, a, b, !older)
+			a.links.updateRelayWorkers(a.store.snapshot())
+			b.links.updateRelayWorkers(b.store.snapshot())
+			sendFixture(t, a, b, bytes.Repeat([]byte("fallback"), 2500), relayRoute)
+			for _, device := range []testDevice{a, b} {
+				views := device.jobs.views()
+				if len(views) != 1 || !views[0].FellBack ||
+					!strings.Contains(views[0].FallbackReason, "Source file-data TCP ports unreachable") ||
+					strings.Contains(views[0].FallbackReason, destinationDataIssue) == older {
+					t.Fatalf("fallback was not recorded in history: %+v", views)
+				}
+			}
+			b.jobs.mu.Lock()
+			defer b.jobs.mu.Unlock()
+			if len(b.jobs.directReceives) != 0 {
+				t.Fatal("unused destination listener was retained")
+			}
+		})
 	}
 }
 

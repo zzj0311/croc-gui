@@ -154,7 +154,7 @@ func TestHeadlessUnitKeepsStateAndRestartsAfterUpdate(t *testing.T) {
 
 func TestPayloadTransportUpdatesAndRelayFallback(t *testing.T) {
 	m := &jobs{}
-	j := &job{}
+	j := &job{jobView: jobView{transferPath: transferPath{FallbackReason: "Source file-data TCP ports unreachable"}}}
 	out := &progressOutput{transport: func(mode string) { m.recordTransport(j, relayRoute, mode) }}
 	for _, mode := range []string{"negotiating", "derp", "p2p"} {
 		_, _ = out.Write([]byte("CROCGUI_TRANSPORT " + mode + "\n"))
@@ -163,7 +163,8 @@ func TestPayloadTransportUpdatesAndRelayFallback(t *testing.T) {
 		}
 	}
 	_, _ = out.Write([]byte("CROCGUI_TRANSPORT tcp\n"))
-	if j.PayloadTransport != "croc-relay" || !j.FellBack || j.FallbackReason == "" {
+	if j.PayloadTransport != "croc-relay" || !j.FellBack || j.NativeP2PIssue == "" ||
+		j.FallbackReason != "Source file-data TCP ports unreachable" {
 		t.Fatalf("missing fallback state: %+v", j.transferPath)
 	}
 }

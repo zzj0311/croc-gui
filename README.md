@@ -22,7 +22,7 @@ Inactive partials expire seven days after the last attempt stops. Use **Transfer
 
 To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
 
-LAN discovery uses mDNS on the local segment. Direct connections require inbound TCP access to the companion and to the bundled croc sender on that network. If those connections are blocked and both devices can reach the configured relay, Croc GUI uses the relay instead. Use the private-network firewall rules for the two executables on Windows.
+LAN discovery uses mDNS on the local segment. Direct transfers use the companion's TCP connection and temporary croc file-data ports. If the receiver cannot reach the sender's file-data ports, an up-to-date receiver can host the ports and let the sender connect outbound. This supports one-way paths such as WSL behind NAT. If neither direction works, Croc GUI can use the configured relay. Use the private-network firewall rules for the two executables on Windows.
 
 Transfer history shows the payload path separately from the device badge. Above croc’s native transfer-size threshold, a relay-backed job can move its file data over direct UDP using Tailcat. It can use a public DERP relay while negotiating or when a direct UDP path is unavailable. Failed setup and older clients use the existing croc relay.
 

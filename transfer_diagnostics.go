@@ -14,6 +14,7 @@ type transferPath struct {
 	FellBack            bool     `json:"fellBack,omitempty"`
 	PayloadTransport    string   `json:"payloadTransport,omitempty"`
 	FallbackReason      string   `json:"fallbackReason,omitempty"`
+	NativeP2PIssue      string   `json:"nativeP2PIssue,omitempty"`
 }
 
 func (m *jobs) recordTransport(j *job, via route, mode string) {
@@ -21,14 +22,14 @@ func (m *jobs) recordTransport(j *job, via route, mode string) {
 	defer m.mu.Unlock()
 	switch mode {
 	case "p2p-setup-failed", "p2p-listener-failed", "p2p-peer-failed":
-		if j.FallbackReason == "" {
-			switch mode {
-			case "p2p-listener-failed":
-				j.FallbackReason = "Native P2P could not start its listener"
-			case "p2p-peer-failed":
-				j.FallbackReason = "Native P2P could not connect to the peer"
-			default:
-				j.FallbackReason = "Native P2P setup could not finish"
+		switch mode {
+		case "p2p-listener-failed":
+			j.NativeP2PIssue = "Native P2P could not start its listener"
+		case "p2p-peer-failed":
+			j.NativeP2PIssue = "Native P2P could not connect to the peer"
+		default:
+			if j.NativeP2PIssue == "" {
+				j.NativeP2PIssue = "Native P2P setup could not finish"
 			}
 		}
 		return
@@ -42,8 +43,8 @@ func (m *jobs) recordTransport(j *job, via route, mode string) {
 			mode = "direct-tcp"
 		} else if j.PayloadTransport != "" && j.PayloadTransport != "croc-relay" {
 			j.FellBack = true
-			if j.FallbackReason == "" {
-				j.FallbackReason = "Native P2P fell back to the croc relay"
+			if j.NativeP2PIssue == "" {
+				j.NativeP2PIssue = "Native P2P fell back to the croc relay"
 			}
 		}
 	default:
@@ -111,8 +112,8 @@ func (j *job) liveRate(now time.Time) float64 {
 }
 
 func (m *jobs) senderPath(j *job, via route, path crocPath) {
-	// A direct sender's croc client is connected to its own embedded relay.
-	// Only the receiver sees the network-facing endpoint of the file socket.
+	// A sender hosting croc connects over loopback. For a destination-hosted
+	// transfer the croc client dials an external endpoint even on direct TCP.
 	if via != relayRoute {
 		return
 	}
@@ -128,7 +129,7 @@ func (m *jobs) receiverPath(j *job, a *receiveAttempt, via route, path crocPath)
 	defer m.mu.Unlock()
 	j.DestinationAdapters = addAdapters(j.DestinationAdapters, adapter)
 	a.result.DestinationAdapters = j.DestinationAdapters
-	if via == directRoute {
+	if via == directRoute && !a.destinationHosted {
 		// IPv6 scopes belong to the observer. The sender matches its own IP.
 		source := path.remote.WithZone("")
 		if !slices.Contains(a.result.ObservedSource, source) && len(a.result.ObservedSource) < maxPathAdapters {
@@ -141,7 +142,7 @@ func (m *jobs) sourceStatus(j *job, attempt string) jobRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return jobRequest{ID: j.ID, Attempt: attempt, SourceAdapters: j.SourceAdapters,
-		FellBack: j.FellBack, FallbackReason: j.FallbackReason}
+		FellBack: j.FellBack, FallbackReason: j.FallbackReason, NativeP2PIssue: j.NativeP2PIssue}
 }
 
 func (m *jobs) recordReceiverPath(j *job, via route, result receiveResult, mapped map[netip.Addr]string) {
@@ -160,6 +161,9 @@ func (m *jobs) recordReceiverPath(j *job, via route, result receiveResult, mappe
 	defer m.mu.Unlock()
 	j.SourceAdapters = addAdapters(j.SourceAdapters, source...)
 	j.DestinationAdapters = addAdapters(j.DestinationAdapters, result.DestinationAdapters...)
+	if via == relayRoute && j.NativeP2PIssue == "" && len(result.NativeP2PIssue) <= 160 {
+		j.NativeP2PIssue = result.NativeP2PIssue
+	}
 	if result.State == "complete" && result.Resumed != nil && *result.Resumed >= 0 && *result.Resumed <= j.Bytes {
 		j.Resumed = *result.Resumed
 	}

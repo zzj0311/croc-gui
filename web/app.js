@@ -413,6 +413,7 @@ function renderTransfers() {
     const destEndpoint = job.kind === "copy" ? destination : receiver ? "This PC" : "Peer";
     label.append(node("small", "payload-path", payloadPathText(job, sourceEndpoint, destEndpoint)));
     if (job.fallbackReason) label.append(node("small", "", job.fallbackReason));
+    if (job.nativeP2PIssue) label.append(node("small", "", job.nativeP2PIssue));
     if (!terminal.has(job.state)) {
       const progress = node("progress");
       progress.max = 100;

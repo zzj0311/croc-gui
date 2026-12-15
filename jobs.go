@@ -77,20 +77,22 @@ type jobs struct {
 	supervised    bool
 	serviceUpdate string
 
-	mu          sync.Mutex
-	tasks       sync.WaitGroup
-	items       map[string]*job
-	remote      map[remoteKey]*job
-	copies      map[remoteKey]copyRecord
-	savedStages map[string]*retainedReceive
-	closing     bool
+	mu             sync.Mutex
+	tasks          sync.WaitGroup
+	items          map[string]*job
+	remote         map[remoteKey]*job
+	copies         map[remoteKey]copyRecord
+	directReceives map[remoteKey]*directReceive
+	savedStages    map[string]*retainedReceive
+	closing        bool
 }
 
 func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 	m := &jobs{
 		ctx: ctx, store: s, tree: fileTree{stateDir: s.dir}, binary: binary, work: work,
 		items: make(map[string]*job), remote: make(map[remoteKey]*job), copies: make(map[remoteKey]copyRecord),
-		savedStages: make(map[string]*retainedReceive),
+		savedStages:    make(map[string]*retainedReceive),
+		directReceives: make(map[remoteKey]*directReceive),
 	}
 	m.restoreReceives()
 	_, _ = m.cleanRetained(time.Now(), false)
@@ -215,6 +217,9 @@ func (m *jobs) workerLocked(run func()) {
 func (m *jobs) close() {
 	m.mu.Lock()
 	m.closing = true
+	for key, prepared := range m.directReceives {
+		m.discardDirectReceiveLocked(key, prepared)
+	}
 	for _, j := range m.items {
 		j.cancel()
 	}
@@ -279,6 +284,13 @@ func (m *jobs) reap() {
 func (m *jobs) cancelPeer(id string, fetchOnly bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !fetchOnly {
+		for key, prepared := range m.directReceives {
+			if key.peer == id {
+				m.discardDirectReceiveLocked(key, prepared)
+			}
+		}
+	}
 	for _, j := range m.items {
 		if !terminal(j.State) && (j.requestedBy == id || j.Peer == id && (!fetchOnly || j.Kind == "serve")) {
 			m.cancelLocked(j)

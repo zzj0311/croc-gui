@@ -23,6 +23,8 @@ const (
 	directPayloadIssue = "Direct file-data TCP ports unreachable"
 )
 
+var errDirectSenderSetup = errors.New("the source could not open its file-data TCP ports")
+
 type fetchRequest struct {
 	ID     string    `json:"id"`
 	Refs   []fileRef `json:"refs"`
@@ -30,18 +32,19 @@ type fetchRequest struct {
 }
 
 type offer struct {
-	ID             string          `json:"id"`
-	Attempt        string          `json:"attempt"`
-	Fetch          string          `json:"fetch,omitempty"`
-	Name           string          `json:"name"`
-	Code           string          `json:"code"`
-	Password       string          `json:"password,omitempty"`
-	Port           int             `json:"port,omitempty"`
-	Bytes          int64           `json:"bytes"`
-	Update         *signedUpdate   `json:"update,omitempty"`
-	FellBack       bool            `json:"fellBack,omitempty"`
-	FallbackReason string          `json:"fallbackReason,omitempty"`
-	Resume         *transferResume `json:"resume,omitempty"`
+	ID                string          `json:"id"`
+	Attempt           string          `json:"attempt"`
+	Fetch             string          `json:"fetch,omitempty"`
+	Name              string          `json:"name"`
+	Code              string          `json:"code"`
+	Password          string          `json:"password,omitempty"`
+	Port              int             `json:"port,omitempty"`
+	Bytes             int64           `json:"bytes"`
+	Update            *signedUpdate   `json:"update,omitempty"`
+	FellBack          bool            `json:"fellBack,omitempty"`
+	FallbackReason    string          `json:"fallbackReason,omitempty"`
+	Resume            *transferResume `json:"resume,omitempty"`
+	DestinationHosted bool            `json:"destinationHosted,omitempty"`
 }
 
 type jobRequest struct {
@@ -50,6 +53,7 @@ type jobRequest struct {
 	SourceAdapters []string `json:"sourceAdapters,omitempty"`
 	FellBack       bool     `json:"fellBack,omitempty"`
 	FallbackReason string   `json:"fallbackReason,omitempty"`
+	NativeP2PIssue string   `json:"nativeP2PIssue,omitempty"`
 }
 
 type receiveResult struct {
@@ -58,14 +62,16 @@ type receiveResult struct {
 	Message             string       `json:"message,omitempty"`
 	DestinationAdapters []string     `json:"destinationAdapters,omitempty"`
 	ObservedSource      []netip.Addr `json:"observedSource,omitempty"`
+	NativeP2PIssue      string       `json:"nativeP2PIssue,omitempty"`
 }
 
 type receiveAttempt struct {
-	id     string
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	result receiveResult // Protected by jobs.mu.
+	id                string
+	ctx               context.Context
+	cancel            context.CancelFunc
+	done              chan struct{}
+	destinationHosted bool
+	result            receiveResult // Protected by jobs.mu.
 }
 
 func (a *receiveAttempt) finished() bool {
@@ -128,10 +134,13 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 			return nil, errors.New("invalid file offer")
 		}
 		return nil, m.receiveOffer(s, req)
-	case "status", "abort", "end":
+	case "status", "abort", "end", "prepare-direct-receive":
 		var req jobRequest
 		if err := json.Unmarshal(body, &req); err != nil || !validHex(req.ID, 32) {
 			return nil, errors.New("invalid transfer request")
+		}
+		if method == "prepare-direct-receive" {
+			return m.prepareDirectReceive(s, req)
 		}
 		return m.remoteAttempt(s.peer, method, req)
 	case "cancel", "fetch-error", "fetch-source-changed":
@@ -233,8 +242,31 @@ func (m *jobs) sendJob(j *job) {
 		m.reportFetchFailure(j, err)
 		return
 	}
-	attempt, err := m.sendAttempt(j, s, false)
+	attempt, err := m.sendAttempt(j, s, false, false)
 	var rejected peerError
+	fallbackReason := "Direct transfer could not start or continue"
+	if s.route == directRoute && attempt == "" && j.ctx.Err() == nil &&
+		(err == peerError(directUnavailable) || errors.Is(err, errDirectSenderSetup)) {
+		fallbackReason = "Source file-data TCP ports unreachable"
+		if errors.Is(err, errDirectSenderSetup) {
+			fallbackReason = errDirectSenderSetup.Error()
+		}
+		if s.alive() {
+			attempt, err = m.sendAttempt(j, s, false, true)
+			switch {
+			case err == peerError("unsupported peer operation"):
+				err = errors.New(fallbackReason)
+			case errors.Is(err, errDirectHostingSetup):
+				fallbackReason += " · " + directSetupIssue
+				err = errors.New(fallbackReason)
+			case errors.Is(err, errDestinationData):
+				fallbackReason += " · " + destinationDataIssue
+				err = errors.New(fallbackReason)
+			case err != nil && !errors.As(err, &rejected) && !errors.Is(err, errSourceChanged):
+				fallbackReason += " · Destination-hosted direct transfer failed"
+			}
+		}
+	}
 	if err != nil && !errors.Is(err, errSourceChanged) && j.ctx.Err() == nil && s.route == directRoute &&
 		(!errors.As(err, &rejected) || string(rejected) == directUnavailable) &&
 		m.store.snapshot().Relay.Address != "" {
@@ -258,17 +290,14 @@ func (m *jobs) sendJob(j *job) {
 			}
 			if routeErr == nil {
 				m.mu.Lock()
-				j.FallbackReason = "Direct transfer could not start or continue"
-				if errors.As(err, &rejected) && string(rejected) == directUnavailable {
-					j.FallbackReason = directPayloadIssue
-				}
+				j.FallbackReason = fallbackReason
 				m.mu.Unlock()
-				attempt, err = m.sendAttempt(j, via, true)
+				attempt, err = m.sendAttempt(j, via, true, false)
 			} else {
 				err = routeErr
 			}
 		} else {
-			err = errors.New("direct file transfer failed and the relay could not reach the device")
+			err = fmt.Errorf("%s. The relay could not reach the device", fallbackReason)
 		}
 	}
 	if err != nil {
@@ -288,7 +317,12 @@ func (m *jobs) reportFetchFailure(j *job, err error) {
 	}
 }
 
-func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
+var (
+	errDestinationData    = errors.New(destinationDataIssue)
+	errDirectHostingSetup = errors.New(directSetupIssue)
+)
+
+func (m *jobs) sendAttempt(j *job, s *session, fellBack, destinationHosted bool) (string, error) {
 	if err := j.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -301,6 +335,7 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	ctx, cancel := context.WithCancel(j.ctx)
 	defer cancel()
 	req := offer{ID: j.ID, Attempt: randomID(), Name: j.Name, Code: freshCode(), Bytes: j.Bytes, FellBack: fellBack, Resume: j.resumeOffer()}
+	req.DestinationHosted = destinationHosted
 	if fellBack {
 		m.mu.Lock()
 		req.FallbackReason = j.FallbackReason
@@ -314,11 +349,42 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	}
 	cfg := m.store.snapshot().Relay
 	base := 0
-	if s.route == directRoute {
+	wireRoute := s.route
+	offered := false
+	if destinationHosted {
+		request := jobRequest{ID: req.ID, Attempt: req.Attempt}
+		defer func() {
+			if !offered {
+				cleanup, stop := context.WithTimeout(m.ctx, 2*time.Second)
+				defer stop()
+				_ = s.call(cleanup, "abort", request, nil)
+			}
+		}()
+		prep, stop := context.WithTimeout(ctx, 6*time.Second)
+		var endpoint directReceiveEndpoint
+		err := s.call(prep, "prepare-direct-receive", request, &endpoint)
+		stop()
+		if err != nil {
+			if err == peerError("unsupported peer operation") {
+				return "", err
+			}
+			return "", errDirectHostingSetup
+		}
+		host, _, err := net.SplitHostPort(s.conn.RemoteAddr().String())
+		if err != nil || endpoint.Port < 1 || endpoint.Port > 65535 || !validHex(endpoint.Password, 32) {
+			return "", errDestinationData
+		}
+		cfg = relayConfig{Address: net.JoinHostPort(host, strconv.Itoa(endpoint.Port)), Password: endpoint.Password}
+		if !directDataReachable(ctx, cfg.Address, cfg.Password) {
+			return "", errDestinationData
+		}
+		req.Password = cfg.Password
+		wireRoute = relayRoute // Croc dials the private listener on the destination.
+	} else if s.route == directRoute {
 		var err error
 		base, err = chooseCrocPort()
 		if err != nil {
-			return "", err
+			return "", errDirectSenderSetup
 		}
 		req.Password = randomID()
 		cfg = relayConfig{Password: req.Password}
@@ -328,9 +394,9 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 	m.connectTransfer(j, s.route, fellBack)
 	work := filepath.Join(j.dir, req.Attempt)
 	spec := crocSpec{
-		Binary: m.binary, Work: work, Code: req.Code, Route: s.route, Relay: cfg,
+		Binary: m.binary, Work: work, Code: req.Code, Route: wireRoute, Relay: cfg,
 		Port: base, Progress: func(p crocProgress) { m.transferProgress(j, s.route, p) },
-		Path:      func(path crocPath) { m.senderPath(j, s.route, path) },
+		Path:      func(path crocPath) { m.senderPath(j, wireRoute, path) },
 		NativeP2P: s.route == relayRoute,
 		Transport: func(mode string) { m.recordTransport(j, s.route, mode) },
 	}
@@ -346,21 +412,28 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 		return "", err
 	}
 	defer func() { cancel(); <-p.done; _ = os.RemoveAll(work) }()
-	if s.route == directRoute {
+	if s.route == directRoute && !destinationHosted {
 		req.Port, err = localCrocReady(ctx, p, base, req.Password)
 		if err != nil {
-			return "", err
+			if errors.Is(err, errSourceChanged) {
+				return "", err
+			}
+			return "", errDirectSenderSetup
 		}
 	}
 	offerCtx, stop := context.WithTimeout(j.ctx, 12*time.Second)
 	err = s.call(offerCtx, "offer", req, nil)
 	stop()
 	if err != nil {
+		if destinationHosted && err == peerError("destination file listener expired") {
+			return "", errDirectHostingSetup
+		}
 		if errors.As(err, new(peerError)) {
 			return "", err
 		}
 		return req.Attempt, err // The remote side may have received the offer.
 	}
+	offered = true
 	m.mu.Lock()
 	if j.State == "connecting" && j.ctx.Err() == nil {
 		j.State = "transferring"
@@ -404,6 +477,7 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 			if result.State != "transferring" {
 				current := m.sourceStatus(j, req.Attempt)
 				if request.FallbackReason != current.FallbackReason || request.FellBack != current.FellBack ||
+					request.NativeP2PIssue != current.NativeP2PIssue ||
 					!slices.Equal(request.SourceAdapters, current.SourceAdapters) {
 					m.reportSourcePath(j, req.Attempt)
 				}
@@ -425,7 +499,7 @@ func (m *jobs) sendAttempt(j *job, s *session, fellBack bool) (string, error) {
 // Send any newly learned source adapters back for its history row.
 func (m *jobs) reportSourcePath(j *job, attempt string) {
 	request := m.sourceStatus(j, attempt)
-	if len(request.SourceAdapters) == 0 && !request.FellBack {
+	if len(request.SourceAdapters) == 0 && !request.FellBack && request.NativeP2PIssue == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(j.ctx, 2*time.Second)
@@ -458,7 +532,11 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	}
 	cfg := m.store.snapshot().Relay
 	var endpoint string
-	if s.route == directRoute {
+	if req.DestinationHosted {
+		if s.route != directRoute || req.Port != 0 || !validHex(req.Password, 32) {
+			return errors.New("invalid destination-hosted file offer")
+		}
+	} else if s.route == directRoute {
 		if req.Port < 1 || req.Port > 65535 || !validHex(req.Password, 32) {
 			return errors.New("invalid direct file endpoint")
 		}
@@ -492,6 +570,19 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 	}
 	key := remoteKey{s.peer, req.ID}
 	j := m.remote[key]
+	if j != nil && j.attempt != nil && j.attempt.id == req.Attempt {
+		return nil
+	}
+	listenerKey := remoteKey{s.peer, req.Attempt}
+	var prepared *directReceive
+	if req.DestinationHosted {
+		prepared = m.directReceives[listenerKey]
+		if prepared == nil || prepared.job != req.ID || prepared.Password != req.Password || prepared.ctx.Err() != nil {
+			return errors.New("destination file listener expired")
+		}
+		endpoint = prepared.address
+		cfg = relayConfig{Password: prepared.Password}
+	}
 	if j == nil {
 		if pkg != nil {
 			if err := m.updateReadyLocked(); err != nil {
@@ -529,15 +620,17 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 		return errors.New("the offered selection does not match this fetch")
 	}
 	if j.attempt != nil {
-		if j.attempt.id == req.Attempt {
-			return nil
-		}
 		if !j.attempt.finished() {
 			return errors.New("the previous transfer attempt is still active")
 		}
 	}
 	ctx, cancel := context.WithCancel(j.ctx)
-	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	if prepared != nil {
+		delete(m.directReceives, listenerKey)
+		prepared.expiry.Stop()
+		context.AfterFunc(ctx, prepared.cancel)
+	}
+	a := &receiveAttempt{id: req.Attempt, ctx: ctx, cancel: cancel, done: make(chan struct{}), destinationHosted: req.DestinationHosted}
 	fellBack := s.route == relayRoute && (req.FellBack || j.Route == directRoute)
 	j.State, j.Route, j.Percent, j.Bytes, j.attempt = "transferring", s.route, -1, req.Bytes, a
 	if req.Resume != nil {
@@ -759,6 +852,12 @@ func validatePayload(path string, size int64) error {
 
 func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, error) {
 	m.mu.Lock()
+	if method == "abort" {
+		key := remoteKey{id, req.Attempt}
+		if prepared := m.directReceives[key]; prepared != nil && prepared.job == req.ID {
+			m.discardDirectReceiveLocked(key, prepared)
+		}
+	}
 	j := m.remote[remoteKey{id, req.ID}]
 	if j == nil || (j.Kind != "fetch" && j.Kind != "receive") {
 		m.mu.Unlock()
@@ -771,6 +870,9 @@ func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, 
 	}
 	if req.Attempt == a.id {
 		j.SourceAdapters = addAdapters(j.SourceAdapters, req.SourceAdapters...)
+		if j.Route == relayRoute && j.NativeP2PIssue == "" && len(req.NativeP2PIssue) <= 160 {
+			j.NativeP2PIssue = req.NativeP2PIssue
+		}
 		if req.FellBack && j.Route == relayRoute {
 			j.FellBack = true
 			if req.FallbackReason != "" && len(req.FallbackReason) <= 160 {
@@ -792,6 +894,7 @@ func (m *jobs) remoteAttempt(id, method string, req jobRequest) (receiveResult, 
 		m.mu.Lock()
 	}
 	result := a.result
+	result.NativeP2PIssue = j.NativeP2PIssue
 	if result.State == "" {
 		result.State = "transferring"
 	}

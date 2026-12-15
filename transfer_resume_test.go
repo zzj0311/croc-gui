@@ -188,10 +188,18 @@ func restartFixtureJobs(t *testing.T, device testDevice) testDevice {
 
 func TestPackagedFetchAndCopyRetryAfterRestart(t *testing.T) {
 	binary := integrationCroc(t)
-	for _, kind := range []string{"fetch", "copy"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name, kind string
+		via        route
+	}{
+		{"fetch", "fetch", directRoute},
+		{"copy via relay", "copy", relayRoute},
+		{"copy with destination hosting", "copy", directRoute},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			kind := scenario.kind
 			cfg := relayConfig{}
-			if kind == "copy" {
+			if scenario.via == relayRoute {
 				cfg = testStockRelay(t)
 			}
 			source := fixtureDevice(t, binary, cfg)
@@ -262,16 +270,24 @@ func TestPackagedFetchAndCopyRetryAfterRestart(t *testing.T) {
 			} else {
 				controller = restartFixtureJobs(t, controller)
 				connectFixtureDirect(t, controller, source)
-				for _, device := range []testDevice{source, destination} {
-					device.links.updateRelayWorkers(device.store.snapshot())
+				if scenario.via == directRoute {
+					connectFixtureOneWay(t, source, destination, false)
+				} else {
+					for _, device := range []testDevice{source, destination} {
+						device.links.updateRelayWorkers(device.store.snapshot())
+					}
+					waitForRoute(t, source, destination.store.id, relayRoute)
 				}
-				waitForRoute(t, source, destination.store.id, relayRoute)
 			}
 			retry, err := controller.jobs.retry(original.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
 			done := waitForJob(t, controller.jobs, retry.ID, "complete")
+			if done.Route != scenario.via || kind == "copy" && scenario.via == directRoute &&
+				(done.PayloadTransport != "direct-tcp" || done.FellBack || len(done.SourceAdapters) == 0 || len(done.DestinationAdapters) == 0) {
+				t.Fatalf("unexpected payload path: %+v", done.transferPath)
+			}
 			if done.Resumed != reused {
 				t.Fatalf("%s reports %d reused bytes", kind, done.Resumed)
 			}
