@@ -43,13 +43,22 @@
 
       <section class="panel" aria-labelledby="browse-title">
         <header class="panel-head">
-          <div><h2 id="browse-title">Remote files</h2><nav id="breadcrumbs" class="breadcrumbs" aria-label="Current folder"></nav></div>
+          <div class="browser-location">
+            <h2 id="browse-title">Remote files</h2>
+            <nav id="breadcrumbs" class="breadcrumbs" aria-label="Current folder"></nav>
+            <form id="go-path-form" class="go-path" hidden>
+              <input id="go-path" aria-label="Go to path" placeholder="Absolute folder path or ~" spellcheck="false">
+              <button type="submit" class="button secondary">Go</button>
+            </form>
+          </div>
           <div class="panel-actions">
+            <button type="button" class="button secondary" id="browse-home" hidden>Home</button>
             <button type="button" class="button secondary" id="refresh" hidden>Refresh</button>
             <button type="button" class="button secondary" id="copy-files" hidden disabled>Copy to…</button>
             <button type="button" class="button primary" id="fetch" hidden disabled>Fetch</button>
           </div>
         </header>
+        <p id="browse-notice" class="browse-note" role="status" hidden></p>
         <div id="file-browser" class="panel-body" aria-live="polite"></div>
       </section>
 
@@ -138,6 +147,19 @@
     <input id="device-name" maxlength="100">
     <label for="receive-dir">Receive folder</label>
     <input id="receive-dir" spellcheck="false">
+    <details class="settings-divider browser-settings" id="browser-settings">
+      <summary>File browsing</summary>
+      <p>Leave Home paths blank to use the remote account’s home.</p>
+      <label for="home-windows">Windows Home</label>
+      <input id="home-windows" placeholder="~" spellcheck="false">
+      <label for="home-linux">Linux Home</label>
+      <input id="home-linux" placeholder="~" spellcheck="false">
+      <label for="home-darwin">macOS Home</label>
+      <input id="home-darwin" placeholder="~" spellcheck="false">
+      <h3>Browse volumes</h3>
+      <p>Choose which local volumes appear to every peer browsing this device.</p>
+      <div id="browser-volumes" aria-live="polite"></div>
+    </details>
     <div class="settings-divider">
       <h3>Croc relay</h3>
       <p>Used when two paired devices can’t connect directly.</p>

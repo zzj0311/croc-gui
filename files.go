@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -50,7 +51,9 @@ type fileRef struct {
 
 type listRequest struct {
 	fileRef
-	After string `json:"after"`
+	After      string `json:"after"`
+	Sort       string `json:"sort,omitempty"`
+	Descending bool   `json:"descending,omitempty"`
 }
 
 type entry struct {
@@ -61,9 +64,10 @@ type entry struct {
 }
 
 type listing struct {
-	Volumes []volume `json:"volumes,omitempty"`
-	Entries []entry  `json:"entries"`
-	Next    string   `json:"next,omitempty"`
+	Volumes  []volume `json:"volumes,omitempty"`
+	Entries  []entry  `json:"entries"`
+	Next     string   `json:"next,omitempty"`
+	Platform string   `json:"platform,omitempty"`
 }
 
 type fileTree struct {
@@ -198,7 +202,11 @@ func (tree fileTree) openChild(parent *os.File, name, path string, parentInfo os
 
 func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error) {
 	if req.Volume == "" && len(req.Path) == 0 {
-		return listing{Volumes: localVolumes()}, nil
+		return listing{Volumes: localVolumes(), Platform: runtime.GOOS}, nil
+	}
+	order, cursor, err := browseOrder(req)
+	if err != nil {
+		return listing{}, err
 	}
 	file, info, path, err := tree.open(req.fileRef)
 	if err != nil {
@@ -221,7 +229,7 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 				return listing{}, errors.New("folder contains too many entries to list")
 			}
 			name := item.Name()
-			if name <= req.After || !localComponent(name) || protectedName(name) ||
+			if (cursor == nil && name <= req.After) || !localComponent(name) || protectedName(name) ||
 				item.Type()&os.ModeSymlink != 0 {
 				continue
 			}
@@ -229,11 +237,14 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 			child, itemInfo, err := tree.openChild(file, name, filepath.Join(path, name), info)
 			if err == nil {
 				_ = child.Close()
-				items = append(items, entry{name, itemInfo.IsDir(), itemInfo.Size(), itemInfo.ModTime()})
+				candidate := entry{name, itemInfo.IsDir(), itemInfo.Size(), itemInfo.ModTime()}
+				if cursor == nil || cursor.Last.Name == "" || order(candidate, cursor.Last) > 0 {
+					items = append(items, candidate)
+				}
 			}
 		}
 		if len(items) > pageSize {
-			sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+			slices.SortFunc(items, order)
 			items = items[:min(pageSize+1, len(items))]
 		}
 		if readErr == io.EOF {
@@ -243,11 +254,19 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 			return listing{}, errors.New("unable to read folder")
 		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	slices.SortFunc(items, order)
 	var next string
 	if len(items) > pageSize {
 		items = items[:pageSize]
 		next = items[len(items)-1].Name
+		if cursor != nil {
+			cursor.Last = items[len(items)-1]
+			data, err := json.Marshal(cursor)
+			if err != nil {
+				return listing{}, errors.New("could not create the next folder page")
+			}
+			next = base64.RawURLEncoding.EncodeToString(data)
+		}
 	}
 	return listing{Entries: items, Next: next}, nil
 }

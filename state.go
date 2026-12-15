@@ -51,6 +51,7 @@ type settings struct {
 	Relay         relayConfig             `json:"relay"`
 	GitHubToken   string                  `json:"githubToken,omitempty"`
 	Peers         map[string]peer         `json:"peers"`
+	Browser       browserPreferences      `json:"browser,omitempty"`
 	SigningKey    []byte                  `json:"signingKey"`
 	SecretKey     []byte                  `json:"secretKey"`
 }
@@ -166,6 +167,7 @@ func (s *store) update(edit func(*settings) error) error {
 	}
 	next.Introductions = cloneRecords(s.settings.Introductions)
 	next.Enrollment = cloneRecords(s.settings.Enrollment)
+	next.Browser.Volumes = cloneRecords(s.settings.Browser.Volumes)
 	if err := edit(&next); err != nil {
 		return err
 	}

@@ -114,7 +114,31 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 		if !m.store.snapshot().Peers[s.peer].Read {
 			return nil, errors.New("full read access was revoked")
 		}
+		if err == nil && list.Platform != "" {
+			volumes := m.store.snapshot().Browser.volumeList(list.Volumes)
+			list.Volumes = list.Volumes[:0]
+			for _, v := range volumes {
+				if v.visible() {
+					list.Volumes = append(list.Volumes, v.volume)
+				}
+			}
+		}
 		return list, err
+	case "resolve-folder":
+		if !p.Read {
+			return nil, errors.New("this device has not granted you full read access")
+		}
+		var path string
+		if err := json.Unmarshal(body, &path); err != nil {
+			return nil, errors.New("invalid folder request")
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+		defer cancel()
+		location, err := m.tree.resolveFolder(ctx, path)
+		if !m.store.snapshot().Peers[s.peer].Read {
+			return nil, errors.New("full read access was revoked")
+		}
+		return location, err
 	case "fetch":
 		if !p.Read {
 			return nil, errors.New("this device has not granted you full read access")

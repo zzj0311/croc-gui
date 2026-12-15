@@ -75,6 +75,11 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .empty .button { margin-top: 11px; }
 .breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px; color: var(--muted); font-size: .78rem; }
 .breadcrumbs:empty { display: none; }
+.browser-location { min-width: 0; flex: 1; }
+.go-path { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
+.go-path input { flex: 1; min-width: 0; }
+.browse-note { color: var(--muted); font-size: .79rem; margin: 0; padding: 8px 17px; }
+.sort-button { display: inline-flex; align-items: center; gap: 5px; }
 .text-button { background: transparent; border: 0; border-radius: 3px; text-align: left; padding: 3px; color: #315e3f; font-weight: 600; overflow-wrap: anywhere; }
 .text-button:hover { text-decoration: underline; }
 .scroll-table { overflow-x: auto; }
@@ -82,6 +87,7 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .file-table th { font-weight: 550; font-size: .75rem; color: var(--muted); background: #f6f8f4; }
 .file-table th, .file-table td { border-bottom: 1px solid #ecf0eb; padding: 9px 8px; }
 .file-table th:first-child, .file-table td:first-child { padding-left: 17px; width: 40px; }
+.volume-table th:first-child, .volume-table td:first-child { width: auto; }
 .file-table th:last-child, .file-table td:last-child { padding-right: 17px; }
 .file-table td { font-size: .87rem; }
 .file-table tbody tr:hover { background: #f7faf4; }
@@ -103,6 +109,10 @@ dialog::backdrop { background: #18282080; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .dialog-head h2 { font-size: 1.25rem; }
 dialog p { color: var(--muted); line-height: 1.45; font-size: .86rem; }
+.browser-settings summary { cursor: pointer; font-weight: 600; }
+dialog .volume-setting { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.volume-setting span { overflow-wrap: anywhere; }
+dialog .volume-setting select { width: auto; flex-shrink: 0; }
 dialog label:not(.check) { display: block; margin: 12px 0 4px; font-size: .81rem; font-weight: 600; }
 dialog select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font: inherit; }
 #pair-permissions { margin-top: 12px; }
@@ -145,7 +155,6 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; accent-colo
   main { padding: 22px 12px; }
   .page-header { align-items: flex-start; }
   .header-actions { justify-content: flex-end; }
-  .file-table .date { display: none; }
   .drop-zone { padding: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -14,7 +14,10 @@ try {
 const state = {
   data: null, peer: null, volume: null, path: [], selected: new Map(),
   browser: null, browseSerial: 0, accessPeer: null, reviewed: null, native: false,
+  browsePlatform: "", browseNotice: "", sort: "name", descending: false, volumeDescending: false,
 };
+const volumeOrder = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});
+const browserPlatforms = ["windows", "linux", "darwin"];
 const terminal = new Set(["complete", "failed", "cancelled"]);
 const routes = {direct: "Direct", relay: "Relay", offline: "Offline", nearby: "Nearby"};
 const jobStates = {
@@ -183,15 +186,23 @@ function renderHeader() {
   byId("pair-open").disabled = !state.data;
 }
 
-function selectPeer(id) {
-  state.peer = id;
+function resetBrowser() {
+  ++state.browseSerial;
   state.volume = null;
   state.path = [];
   state.selected.clear();
   state.browser = null;
+  state.browsePlatform = "";
+  state.browseNotice = "";
+  closePathEditor();
+}
+
+function selectPeer(id) {
+  state.peer = id;
+  resetBrowser();
   renderDevices();
   renderHeader();
-  loadFolder();
+  openPeerBrowser();
 }
 
 async function refreshState() {
@@ -207,17 +218,15 @@ async function refreshState() {
   if (JSON.stringify(previous?.pairing) !== JSON.stringify(data.pairing)) renderPairRequests();
   if (!selectedPeer()) {
     state.peer = data.devices.find(online)?.id || data.devices[0]?.id || null;
-    state.volume = null;
-    state.path = [];
-    state.selected.clear();
-    state.browser = null;
+    resetBrowser();
   }
   const after = selectedPeer();
   if (JSON.stringify(previous?.devices) !== JSON.stringify(data.devices)) renderDevices();
   renderHeader();
   if (JSON.stringify(previous?.jobs) !== JSON.stringify(data.jobs)) renderTransfers();
   if (!previous || before?.id !== after?.id || before?.paired !== after?.paired || online(before) !== online(after)) {
-    await loadFolder();
+    if (state.volume || state.browsePlatform) await loadFolder();
+    else await openPeerBrowser();
   } else {
     updateFetchButton();
   }
@@ -226,19 +235,125 @@ async function refreshState() {
 function renderBreadcrumbs() {
   const crumbs = byId("breadcrumbs");
   crumbs.replaceChildren();
-  if (!state.volume) return;
-  crumbs.append(button("Volumes", "text-button", () => goFolder(null, [])));
-  const segments = [state.volume.name, ...state.path];
-  segments.forEach((segment, index) => {
-    crumbs.append(node("span", "", "›"));
-    if (index === segments.length - 1) crumbs.append(node("span", "", segment));
-    else crumbs.append(button(segment, "text-button", () => goFolder(state.volume, state.path.slice(0, index))));
-  });
+  if (!online(selectedPeer())) return;
+  if (state.volume || state.browsePlatform) {
+    crumbs.append(button("Volumes", "text-button", () => goFolder(null, [])));
+  }
+  if (state.volume) {
+    [state.volume.name, ...state.path].forEach((segment, index, segments) => {
+      crumbs.append(node("span", "", "›"));
+      if (index < segments.length - 1) {
+        crumbs.append(button(segment, "text-button", () => goFolder(state.volume, state.path.slice(0, index))));
+      } else if (state.browsePlatform) {
+        const current = button(segment, "text-button", openPathEditor);
+        current.title = "Go to path";
+        current.setAttribute("aria-label", "Edit path, " + segment);
+        crumbs.append(current);
+      } else crumbs.append(node("span", "", segment));
+    });
+  } else if (state.browsePlatform) {
+    crumbs.append(button("Go to path…", "text-button", openPathEditor));
+  }
+}
+
+function openPathEditor() {
+  if (!state.browsePlatform || !online(selectedPeer())) return;
+  const sep = state.browsePlatform === "windows" ? "\\" : "/";
+  const root = state.volume?.name || "";
+  const input = byId("go-path");
+  input.value = state.path.length ? (root.endsWith(sep) ? root : root + sep) + state.path.join(sep) : root;
+  byId("breadcrumbs").hidden = true;
+  byId("go-path-form").hidden = false;
+  input.focus();
+  input.select();
+}
+
+function closePathEditor() {
+  byId("go-path-form").hidden = true;
+  byId("breadcrumbs").hidden = false;
+}
+
+function requestFolder(peer, volume, path, after = "") {
+  const req = {volume: volume?.id || "", path, after};
+  if (volume && state.browsePlatform) {
+    req.sort = state.sort;
+    req.descending = state.descending;
+  }
+  return post("peer/" + peer.id + "/list", req);
+}
+
+async function openPeerBrowser() {
+  const peer = selectedPeer();
+  if (!online(peer)) {
+    await loadFolder();
+    return;
+  }
+  const sequence = ++state.browseSerial;
+  state.browser = {loading: true};
+  renderBrowser();
+  try {
+    const root = await requestFolder(peer, null, []);
+    if (sequence !== state.browseSerial) return;
+    state.browsePlatform = browserPlatforms.includes(root.platform) ? root.platform : "";
+    if (state.browsePlatform) await goHome(root);
+    else {
+      state.browser = root;
+      renderBrowser();
+    }
+  } catch (error) {
+    if (sequence !== state.browseSerial) return;
+    state.browser = {error: error.message};
+    renderBrowser();
+  }
+}
+
+async function goHome(root = null) {
+  const home = state.data?.config.browserHomes?.[state.browsePlatform] || "~";
+  try {
+    await goToPath(home);
+  } catch (error) {
+    state.browseNotice = "Home is unavailable. " + error.message;
+    if (root) {
+      state.browser = root;
+      renderBrowser();
+    }
+    else {
+      closePathEditor();
+      state.volume = null;
+      state.path = [];
+      state.selected.clear();
+      await loadFolder();
+    }
+  }
+}
+
+async function goToPath(path, fromEditor = false) {
+  const peer = selectedPeer();
+  if (!online(peer) || !state.browsePlatform) return;
+  const sequence = ++state.browseSerial;
+  const current = () => sequence === state.browseSerial && (!fromEditor || !byId("go-path-form").hidden);
+  try {
+    const location = await post("peer/" + peer.id + "/resolve-folder", path);
+    if (!current()) return;
+    const listing = await requestFolder(peer, location.volume, location.path);
+    if (!current()) return;
+    state.volume = location.volume;
+    state.path = location.path;
+    state.selected.clear();
+    state.browser = listing;
+    state.browseNotice = "";
+    closePathEditor();
+    renderBrowser();
+  } catch (error) {
+    if (current()) throw error;
+  }
 }
 
 function goFolder(volume, path) {
+  closePathEditor();
   state.volume = volume;
   state.path = path;
+  state.browseNotice = "";
   state.selected.clear();
   state.browser = null;
   loadFolder();
@@ -257,15 +372,21 @@ async function loadFolder(after = "") {
     renderBrowser();
   }
   try {
-    const listing = await post("peer/" + peer.id + "/list", {
-      volume: state.volume?.id || "", path: state.path, after,
-    });
+    const listing = await requestFolder(peer, state.volume, state.path, after);
     if (sequence !== state.browseSerial) return;
-    if (after) listing.entries = [...(state.browser.entries || []), ...(listing.entries || [])];
+    if (after) {
+      const entries = new Map((state.browser.entries || []).map((entry) => [entry.name, entry]));
+      for (const entry of listing.entries || []) if (!entries.has(entry.name)) entries.set(entry.name, entry);
+      listing.entries = [...entries.values()];
+    }
+    if (!state.volume) state.browsePlatform = browserPlatforms.includes(listing.platform) ? listing.platform : "";
     state.browser = listing;
+    renderBrowser();
+    return listing;
   } catch (error) {
     if (sequence !== state.browseSerial) return;
-    state.browser = {error: error.message};
+    if (after) tell(error.message);
+    else state.browser = {error: error.message};
   }
   renderBrowser();
 }
@@ -286,6 +407,10 @@ function renderBrowser() {
   renderBreadcrumbs();
   const peer = selectedPeer();
   const listing = state.browser;
+  const notice = byId("browse-notice");
+  notice.textContent = state.browseNotice;
+  notice.hidden = !state.browseNotice;
+  byId("browse-home").hidden = !online(peer) || !state.browsePlatform;
   byId("refresh").hidden = !online(peer);
   updateFetchButton();
   if (!peer) {
@@ -301,14 +426,22 @@ function renderBrowser() {
   } else if (listing?.error) {
     panel.append(emptyElement("Can’t open this location", listing.error));
   } else if (listing && !state.volume) {
-    if (listing.volumes?.length) renderFiles(panel, listing.volumes, true);
-    else panel.append(emptyElement("No volumes available", "Refresh once a local drive has been mounted."));
+    if (listing.volumes?.length) {
+      const volumes = [...listing.volumes].sort((a, b) =>
+        volumeOrder.compare(a.name, b.name) * (state.volumeDescending ? -1 : 1));
+      renderFiles(panel, volumes, true);
+    } else panel.append(emptyElement("No volumes visible", "Check volume visibility on the sharing device or go directly to a folder."));
   } else if (listing?.entries?.length) {
+    if (state.browsePlatform && state.sort === "size") {
+      panel.append(node("p", "browse-note", "Folders are sorted by name. Files are sorted by size."));
+    }
     renderFiles(panel, listing.entries, false);
     if (listing.next) {
       panel.append(button("Load more", "button secondary load-more", async (event) => {
         event.currentTarget.disabled = true;
+        const control = event.currentTarget;
         await loadFolder(listing.next);
+        control.disabled = false;
       }));
     }
   } else if (listing) {
@@ -318,7 +451,7 @@ function renderBrowser() {
 
 function renderFiles(panel, entries, volumes) {
   const scroll = node("div", "scroll-table");
-  const table = node("table", "file-table");
+  const table = node("table", volumes ? "file-table volume-table" : "file-table");
   const heading = node("tr");
   const selectAll = node("input");
   selectAll.type = "checkbox";
@@ -326,17 +459,48 @@ function renderFiles(panel, entries, volumes) {
   selectAll.checked = entries.length > 0 && entries.every((item) => state.selected.has(item.name));
   selectAll.indeterminate = !selectAll.checked && entries.some((item) => state.selected.has(item.name));
   selectAll.addEventListener("change", () => {
-    state.selected.clear();
-    if (selectAll.checked) {
-      for (const item of entries.slice(0, 256)) {
+    for (const item of entries) {
+      if (!selectAll.checked) state.selected.delete(item.name);
+      else if (state.selected.size < 256) {
         state.selected.set(item.name, {volume: state.volume.id, path: [...state.path, item.name]});
       }
     }
     renderBrowser();
   });
-  const selectHead = node("th");
-  if (!volumes) selectHead.append(selectAll);
-  heading.append(selectHead, node("th", "", "Name"), node("th", "", "Size"), node("th", "date", "Modified"));
+  const columns = volumes ? [["Name", "name", ""]] : [["Name", "name", ""], ["Size", "size", ""], ["Modified", "modified", "date"]];
+  if (!volumes) {
+    const selectHead = node("th");
+    selectHead.append(selectAll);
+    heading.append(selectHead);
+  }
+  for (const [label, column, className] of columns) {
+    const header = node("th", className);
+    header.scope = "col";
+    if (volumes || state.browsePlatform) {
+      const active = volumes || state.sort === column;
+      const descending = volumes ? state.volumeDescending : state.descending;
+      if (active) header.setAttribute("aria-sort", descending ? "descending" : "ascending");
+      const sortButton = button(label, "text-button sort-button", async (event) => {
+        if (volumes) {
+          state.volumeDescending = !state.volumeDescending;
+          renderBrowser();
+        } else {
+          state.descending = active && !state.descending;
+          state.sort = column;
+          await loadFolder();
+        }
+        if (event.detail === 0) byId("file-browser").querySelector("[data-sort=" + column + "]")?.focus();
+      });
+      sortButton.dataset.sort = column;
+      if (active) {
+        const arrow = node("span", "", descending ? "↓" : "↑");
+        arrow.setAttribute("aria-hidden", "true");
+        sortButton.append(arrow);
+      }
+      header.append(sortButton);
+    } else header.textContent = label;
+    heading.append(header);
+  }
   const head = node("thead");
   head.append(heading);
   table.append(head);
@@ -359,7 +523,7 @@ function renderFiles(panel, entries, volumes) {
           tell("Select up to 256 entries per transfer.");
         }
         selectAll.checked = entries.every((entry) => state.selected.has(entry.name));
-        selectAll.indeterminate = !selectAll.checked && state.selected.size > 0;
+        selectAll.indeterminate = !selectAll.checked && entries.some((entry) => state.selected.has(entry.name));
         updateFetchButton();
       });
       check.append(input);
@@ -374,7 +538,8 @@ function renderFiles(panel, entries, volumes) {
     else label.append(node("span", "", item.name));
     name.append(label);
     const modified = item.modified ? new Date(item.modified).toLocaleString() : "—";
-    row.append(check, name, node("td", "size", volumes || item.folder ? "—" : byteText(item.size)),
+    if (volumes) row.append(name);
+    else row.append(check, name, node("td", "size", item.folder ? "—" : byteText(item.size)),
       node("td", "date", modified));
     body.append(row);
   }
@@ -791,11 +956,49 @@ async function installPeerUpdate(event) {
   }
 }
 
+let browserVolumeRequest = 0;
+
+async function loadBrowserVolumeSettings() {
+  const request = ++browserVolumeRequest;
+  const panel = byId("browser-volumes");
+  panel.textContent = "Loading volumes…";
+  try {
+    const volumes = await api("browser-volumes");
+    if (request !== browserVolumeRequest) return;
+    panel.replaceChildren();
+    if (!volumes?.length) panel.textContent = "No local volumes are available.";
+    for (const volume of volumes || []) {
+      const row = node("label", "volume-setting");
+      const select = node("select");
+      select.setAttribute("aria-label", "Visibility of " + volume.name);
+      select.dataset.volume = volume.id;
+      select.dataset.initial = volume.preference;
+      for (const [value, label] of [
+        ["auto", volume.hiddenByDefault ? "Automatic (hidden)" : "Automatic (shown)"],
+        ["show", "Show"], ["hide", "Hide"],
+      ]) {
+        const option = node("option", "", label);
+        option.value = value;
+        select.append(option);
+      }
+      select.value = volume.preference;
+      row.append(node("span", "", volume.name), select);
+      panel.append(row);
+    }
+  } catch (error) {
+    if (request === browserVolumeRequest) panel.textContent = error.message;
+  }
+}
+
 function openSettings() {
   if (!state.data) return;
   const config = state.data.config;
   byId("device-name").value = config.name;
   byId("receive-dir").value = config.receiveDir;
+  for (const platform of browserPlatforms) byId("home-" + platform).value = config.browserHomes?.[platform] || "";
+  byId("browser-volumes").replaceChildren();
+  ++browserVolumeRequest;
+  if (byId("browser-settings").open) loadBrowserVolumeSettings();
   byId("relay-address").value = config.relayAddress;
   byId("relay-password").value = "";
   byId("relay-password").placeholder = config.hasRelayPassword ? "Saved password" : "Use relay default";
@@ -849,12 +1052,17 @@ async function saveSettings(test) {
 }
 
 function settingsInput() {
+  const homes = Object.fromEntries(browserPlatforms.map((platform) => [platform, byId("home-" + platform).value]));
+  const volumes = Object.fromEntries(Array.from(byId("browser-volumes").querySelectorAll("select"))
+    .filter((select) => select.value !== select.dataset.initial)
+    .map((select) => [select.dataset.volume, select.value]));
   return {
     name: byId("device-name").value, receiveDir: byId("receive-dir").value,
     relayAddress: byId("relay-address").value, relayPassword: byId("relay-password").value,
     clearPassword: byId("clear-password").checked, autoStart: byId("auto-start").checked,
     askPairing: byId("pairing-mode").value === "ask",
     githubToken: byId("github-token").value, clearGitHubToken: byId("clear-github-token").checked,
+    browser: {homes, volumes},
   };
 }
 
@@ -997,6 +1205,11 @@ byId("peer-update-open").addEventListener("click", openPeerUpdate);
 byId("peer-update-install").addEventListener("click", installPeerUpdate);
 byId("unpair").addEventListener("click", () => saveAccess(true));
 byId("settings-open").addEventListener("click", openSettings);
+byId("browser-settings").addEventListener("toggle", (event) => {
+  if (event.currentTarget.open && byId("settings-dialog").open && !byId("browser-volumes").hasChildNodes()) {
+    loadBrowserVolumeSettings();
+  }
+});
 const settingsDialog = byId("settings-dialog");
 let pressedSettingsBackdrop = false;
 function isSettingsBackdrop(event) {
@@ -1025,6 +1238,40 @@ byId("quit").addEventListener("click", async () => {
 byId("refresh").addEventListener("click", () => {
   state.selected.clear();
   loadFolder();
+});
+byId("browse-home").addEventListener("click", () => goHome());
+byId("go-path-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector("button");
+  submit.disabled = true;
+  try {
+    await goToPath(byId("go-path").value, true);
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    submit.disabled = false;
+  }
+});
+byId("go-path").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closePathEditor();
+    byId("breadcrumbs").lastElementChild?.focus();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (document.querySelector("dialog[open]") || !online(selectedPeer())) return;
+  if (state.native && state.browsePlatform && event.ctrlKey && !event.altKey && event.key.toLowerCase() === "l") {
+    event.preventDefault();
+    openPathEditor();
+  }
+  if (event.altKey && !event.ctrlKey && event.key === "ArrowUp" && state.volume &&
+      !event.target.matches?.("input, textarea, select, [contenteditable]")) {
+    event.preventDefault();
+    if (state.path.length) goFolder(state.volume, state.path.slice(0, -1));
+    else goFolder(null, []);
+  }
 });
 byId("fetch").addEventListener("click", fetchSelection);
 async function pickFiles(folder) {

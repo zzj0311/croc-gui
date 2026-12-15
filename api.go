@@ -50,17 +50,18 @@ type deviceView struct {
 }
 
 type configView struct {
-	Name           string `json:"name"`
-	ReceiveDir     string `json:"receiveDir"`
-	RelayAddress   string `json:"relayAddress"`
-	RelayPassword  bool   `json:"hasRelayPassword"`
-	AutoStart      bool   `json:"autoStart"`
-	HasGitHubToken bool   `json:"hasGitHubToken"`
-	Version        string `json:"version"`
-	UpdateNotice   string `json:"updateNotice,omitempty"`
-	AskPairing     bool   `json:"askPairing"`
-	HeadlessLinux  bool   `json:"headlessLinux,omitempty"`
-	UpdatePlatform string `json:"updatePlatform"`
+	Name           string       `json:"name"`
+	ReceiveDir     string       `json:"receiveDir"`
+	RelayAddress   string       `json:"relayAddress"`
+	RelayPassword  bool         `json:"hasRelayPassword"`
+	AutoStart      bool         `json:"autoStart"`
+	HasGitHubToken bool         `json:"hasGitHubToken"`
+	Version        string       `json:"version"`
+	UpdateNotice   string       `json:"updateNotice,omitempty"`
+	AskPairing     bool         `json:"askPairing"`
+	HeadlessLinux  bool         `json:"headlessLinux,omitempty"`
+	UpdatePlatform string       `json:"updatePlatform"`
+	BrowserHomes   browserHomes `json:"browserHomes"`
 }
 
 type dashboard struct {
@@ -94,6 +95,9 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("POST /api/pairing/{action}", a.pairingAction)
 	mux.HandleFunc("POST /api/peer/{id}", a.peer)
 	mux.HandleFunc("POST /api/settings", a.settings)
+	mux.HandleFunc("GET /api/browser-volumes", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, a.store.snapshot().Browser.volumeList(localVolumes()), nil)
+	})
 	mux.HandleFunc("GET /api/headless-service", a.headlessStatus)
 	mux.HandleFunc("POST /api/test-relay", a.testRelay)
 	mux.HandleFunc("GET /api/update", func(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +108,7 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("GET /api/peer/{id}/update", a.peerUpdateInfo)
 	mux.HandleFunc("POST /api/peer/{id}/update", a.requestPeerUpdate)
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
+	mux.HandleFunc("POST /api/peer/{id}/resolve-folder", a.resolveFolder)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
 	mux.HandleFunc("GET /api/peer/{id}/copy-targets", a.copyTargets)
 	mux.HandleFunc("POST /api/peer/{id}/copy", a.copy)
@@ -232,6 +237,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 			HasGitHubToken: cfg.GitHubToken != "", Version: releaseinfo.Version, UpdateNotice: string(notice),
 			AskPairing: cfg.AskPairing, HeadlessLinux: a.isHeadlessLinux(),
 			UpdatePlatform: packageLabel(),
+			BrowserHomes:   cfg.Browser.Homes,
 		},
 		Devices: make([]deviceView, 0), Jobs: a.jobs.views(), Croc: a.jobs.binary != "",
 		SavedPartials: a.jobs.savedPartialCount(), UpdateDownloads: partialUpdateViews(a.store.dir),
@@ -367,18 +373,25 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name             string `json:"name"`
-		ReceiveDir       string `json:"receiveDir"`
-		RelayAddress     string `json:"relayAddress"`
-		RelayPassword    string `json:"relayPassword"`
-		ClearPassword    bool   `json:"clearPassword"`
-		AutoStart        bool   `json:"autoStart"`
-		AskPairing       *bool  `json:"askPairing,omitempty"`
-		GitHubToken      string `json:"githubToken"`
-		ClearGitHubToken bool   `json:"clearGitHubToken"`
+		Name             string              `json:"name"`
+		ReceiveDir       string              `json:"receiveDir"`
+		RelayAddress     string              `json:"relayAddress"`
+		RelayPassword    string              `json:"relayPassword"`
+		ClearPassword    bool                `json:"clearPassword"`
+		AutoStart        bool                `json:"autoStart"`
+		AskPairing       *bool               `json:"askPairing,omitempty"`
+		GitHubToken      string              `json:"githubToken"`
+		ClearGitHubToken bool                `json:"clearGitHubToken"`
+		Browser          *browserPreferences `json:"browser,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
+	}
+	if req.Browser != nil {
+		if err := validateBrowserPreferences(req.Browser); err != nil {
+			reply(w, nil, err)
+			return
+		}
 	}
 	req.Name, req.RelayAddress = strings.TrimSpace(req.Name), strings.TrimSpace(req.RelayAddress)
 	req.RelayPassword = strings.TrimSpace(req.RelayPassword)
@@ -405,6 +418,19 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 	old := a.store.snapshot()
 	err = a.store.update(func(cfg *settings) error {
 		cfg.Name, cfg.ReceiveDir = req.Name, req.ReceiveDir
+		if req.Browser != nil {
+			cfg.Browser.Homes = req.Browser.Homes
+			for id, preference := range req.Browser.Volumes {
+				if preference == "auto" {
+					delete(cfg.Browser.Volumes, id)
+				} else {
+					cfg.Browser.Volumes[id] = preference
+				}
+			}
+			if len(cfg.Browser.Volumes) > 4096 {
+				return errors.New("too many saved volume preferences")
+			}
+		}
 		if req.AskPairing != nil {
 			cfg.AskPairing = *req.AskPairing
 		}
@@ -480,6 +506,18 @@ func (a *api) list(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var result listing
 	err := a.links.call(ctx, r.PathValue("id"), "list", req, &result)
+	reply(w, result, err)
+}
+
+func (a *api) resolveFolder(w http.ResponseWriter, r *http.Request) {
+	var path string
+	if !decode(w, r, &path) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	var result folderLocation
+	err := a.links.call(ctx, r.PathValue("id"), "resolve-folder", path, &result)
 	reply(w, result, err)
 }
 
