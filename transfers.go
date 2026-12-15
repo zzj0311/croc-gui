@@ -69,6 +69,7 @@ type receiveResult struct {
 	NativeP2PIssue      string       `json:"nativeP2PIssue,omitempty"`
 	CanHandoff          bool         `json:"canHandoff,omitempty"`
 	Retryable           *bool        `json:"retryable,omitempty"`
+	PayloadStarted      bool         `json:"payloadStarted,omitempty"`
 }
 
 type receiveAttempt struct {
@@ -387,6 +388,9 @@ func (m *jobs) sendAttempt(j *job, setup context.Context, s *session, fellBack, 
 			m.transferProgress(j, s.route, p)
 		},
 		Path: func(path crocPath) {
+			// Croc reports this socket after moving a chunk. The process may
+			// exit before its next periodic byte counter reaches the GUI.
+			payload.Store(true)
 			if !req.PreparedSender {
 				m.senderPath(j, wireRoute, path)
 			}
@@ -493,6 +497,9 @@ func (m *jobs) sendAttempt(j *job, setup context.Context, s *session, fellBack, 
 			if processDone == nil && senderErr == nil && result.State == "transferring" {
 				// The receiver may still be verifying a resumed file.
 				finalTimer = time.After(15 * time.Second)
+			}
+			if result.PayloadStarted {
+				payload.Store(true)
 			}
 			m.recordReceiverPath(j, s.route, result, mapped)
 			if allowSwitch && s.route == relayRoute && processDone != nil && result.CanHandoff && result.State == "transferring" &&

@@ -130,6 +130,7 @@ func (m *jobs) receiverPath(j *job, a *receiveAttempt, via route, path crocPath)
 	defer m.mu.Unlock()
 	j.DestinationAdapters = addAdapters(j.DestinationAdapters, adapter)
 	a.result.DestinationAdapters = j.DestinationAdapters
+	a.result.PayloadStarted = true
 	if via == directRoute && !a.destinationHosted {
 		// IPv6 scopes belong to the observer. The sender matches its own IP.
 		source := path.remote.WithZone("")
