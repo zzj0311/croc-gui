@@ -117,20 +117,24 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 		}
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
-		list, err := m.tree.list(ctx, req)
-		if !m.store.snapshot().Peers[s.peer].Read {
+		cfg := m.store.snapshot()
+		list, err := m.tree.list(ctx, req, cfg.Browser)
+		current := m.store.snapshot().Peers[s.peer]
+		if !current.Read {
 			return nil, errors.New("full read access was revoked")
 		}
-		if err == nil && list.Platform != "" {
-			volumes := m.store.snapshot().Browser.volumeList(list.Volumes)
-			list.Volumes = list.Volumes[:0]
-			for _, v := range volumes {
-				if v.visible() {
-					list.Volumes = append(list.Volumes, v.volume)
-				}
-			}
+		if err == nil {
+			list.Browser = &browserProfile{Home: cfg.Browser.Home, CanManage: current.ManageBrowsing}
 		}
 		return list, err
+	case "browse-edit":
+		var req browserEdit
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, errors.New("invalid browser preference")
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+		defer cancel()
+		return nil, m.store.editBrowser(ctx, s.peer, m.tree, req)
 	case "resolve-folder":
 		if !p.Read {
 			return nil, errors.New("this device has not granted you full read access")

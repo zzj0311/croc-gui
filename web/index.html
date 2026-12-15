@@ -57,11 +57,18 @@
           </div>
           <div class="panel-actions">
             <button type="button" class="button secondary" id="browse-home" hidden>Home</button>
+            <button type="button" class="button secondary" id="browse-set-home" hidden>Set as Home</button>
+            <button type="button" class="text-button" id="browse-reset-home" hidden>Reset Home</button>
             <button type="button" class="button secondary" id="refresh" hidden>Refresh</button>
             <button type="button" class="button secondary" id="copy-files" hidden disabled>Copy to…</button>
             <button type="button" class="button primary" id="fetch" hidden disabled>Fetch</button>
           </div>
         </header>
+        <div class="browse-tools" id="browse-tools" hidden>
+          <label for="browse-find">Find</label>
+          <input id="browse-find" type="search" placeholder="Find in folder" maxlength="256" autocomplete="off" spellcheck="false" aria-keyshortcuts="Control+F Meta+F">
+          <label class="check"><input id="browse-show-hidden" type="checkbox"> Show hidden</label>
+        </div>
         <p id="browse-notice" class="browse-note" role="status" hidden></p>
         <div id="file-browser" class="panel-body" aria-live="polite"></div>
       </section>
@@ -110,6 +117,7 @@
     <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="access-peer"></p>
     <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files without a prompt.</small></span></label>
+    <label class="check access-check"><input id="access-browse" type="checkbox"><span><strong>Manage browsing</strong><small>Let this device change the shared Home and hidden paths. Requires Full read access.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
     <label for="direct-address">Direct address</label>
     <input id="direct-address" placeholder="device.example.net:41773" spellcheck="false">
@@ -161,19 +169,6 @@
     <input id="device-name" maxlength="100">
     <label for="receive-dir">Receive folder</label>
     <input id="receive-dir" spellcheck="false">
-    <details class="settings-divider browser-settings" id="browser-settings">
-      <summary>File browsing</summary>
-      <p>Leave Home paths blank to use the remote account’s home.</p>
-      <label for="home-windows">Windows Home</label>
-      <input id="home-windows" placeholder="~" spellcheck="false">
-      <label for="home-linux">Linux Home</label>
-      <input id="home-linux" placeholder="~" spellcheck="false">
-      <label for="home-darwin">macOS Home</label>
-      <input id="home-darwin" placeholder="~" spellcheck="false">
-      <h3>Browse volumes</h3>
-      <p>Choose which local volumes appear to every peer browsing this device.</p>
-      <div id="browser-volumes" aria-live="polite"></div>
-    </details>
     <div class="settings-divider">
       <h3>Croc relay</h3>
       <p>Used when two paired devices can’t connect directly.</p>

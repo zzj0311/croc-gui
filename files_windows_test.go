@@ -27,7 +27,7 @@ func TestWindowsCloudPlaceholder(t *testing.T) {
 	}
 	tree := fileTree{stateDir: t.TempDir()}
 	ref := fileReference(t, root)
-	listing, err := tree.list(t.Context(), listRequest{fileRef: ref})
+	listing, err := tree.list(t.Context(), listRequest{fileRef: ref}, browserPreferences{})
 	if err != nil {
 		t.Fatal("could not browse the Windows Cloud Files folder", err)
 	}

@@ -33,12 +33,13 @@ type relayConfig struct {
 }
 
 type peer struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Exchange      []byte `json:"exchange"`
-	Read          bool   `json:"read"`
-	Update        bool   `json:"update,omitempty"`
-	DirectAddress string `json:"directAddress,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Exchange       []byte `json:"exchange"`
+	Read           bool   `json:"read"`
+	Update         bool   `json:"update,omitempty"`
+	ManageBrowsing bool   `json:"manageBrowsing,omitempty"`
+	DirectAddress  string `json:"directAddress,omitempty"`
 }
 
 type settings struct {
@@ -168,6 +169,7 @@ func (s *store) update(edit func(*settings) error) error {
 	next.Introductions = cloneRecords(s.settings.Introductions)
 	next.Enrollment = cloneRecords(s.settings.Enrollment)
 	next.Browser.Volumes = cloneRecords(s.settings.Browser.Volumes)
+	next.Browser.HiddenPaths = cloneRecords(s.settings.Browser.HiddenPaths)
 	if err := edit(&next); err != nil {
 		return err
 	}

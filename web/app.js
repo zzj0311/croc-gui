@@ -15,7 +15,9 @@ const state = {
   data: null, peer: null, volume: null, path: [], selected: new Map(),
   browser: null, browseSerial: 0, accessPeer: null, reviewed: null, native: false,
   browsePlatform: "", browseNotice: "", sort: "name", descending: false, volumeDescending: false,
+  browseProfile: null, browseQuery: "", showHidden: false,
 };
+let findTimer;
 const volumeOrder = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});
 const browserPlatforms = ["windows", "linux", "darwin"];
 const terminal = new Set(["complete", "failed", "cancelled"]);
@@ -193,6 +195,9 @@ function resetBrowser() {
   state.selected.clear();
   state.browser = null;
   state.browsePlatform = "";
+  state.browseProfile = null;
+  state.showHidden = false;
+  resetFind();
   state.browseNotice = "";
   closePathEditor();
 }
@@ -274,56 +279,78 @@ function closePathEditor() {
   byId("breadcrumbs").hidden = false;
 }
 
-function requestFolder(peer, volume, path, after = "") {
+function requestFolder(peer, volume, path, after = "", query = state.browseQuery) {
   const req = {volume: volume?.id || "", path, after};
   if (volume && state.browsePlatform) {
     req.sort = state.sort;
     req.descending = state.descending;
   }
+  if (state.browseProfile) {
+    req.query = query;
+    req.showHidden = state.showHidden;
+  }
   return post("peer/" + peer.id + "/list", req);
 }
 
+function applyListing(listing) {
+  state.browseProfile = listing.browser || null;
+  if (!state.volume) state.browsePlatform = browserPlatforms.includes(listing.platform) ? listing.platform : "";
+  state.browser = listing;
+  renderBrowser();
+}
+
 async function openPeerBrowser() {
-  const peer = selectedPeer();
-  if (!online(peer)) {
+  if (!online(selectedPeer())) {
     await loadFolder();
     return;
   }
-  const sequence = ++state.browseSerial;
   state.browser = {loading: true};
   renderBrowser();
-  try {
-    const root = await requestFolder(peer, null, []);
-    if (sequence !== state.browseSerial) return;
-    state.browsePlatform = browserPlatforms.includes(root.platform) ? root.platform : "";
-    if (state.browsePlatform) await goHome(root);
-    else {
-      state.browser = root;
-      renderBrowser();
-    }
-  } catch (error) {
-    if (sequence !== state.browseSerial) return;
-    state.browser = {error: error.message};
-    renderBrowser();
-  }
+  await goHome();
 }
 
-async function goHome(root = null) {
-  const home = state.data?.config.browserHomes?.[state.browsePlatform] || "~";
+async function goHome() {
+  const peer = selectedPeer();
+  if (!online(peer)) return;
+  const sequence = ++state.browseSerial;
+  let root;
+  resetFind();
+  closePathEditor();
   try {
-    await goToPath(home);
-  } catch (error) {
-    state.browseNotice = "Home is unavailable. " + error.message;
-    if (root) {
-      state.browser = root;
-      renderBrowser();
-    }
-    else {
-      closePathEditor();
+    root = await requestFolder(peer, null, []);
+    if (sequence !== state.browseSerial) return;
+    state.browseProfile = root.browser || null;
+    state.browsePlatform = browserPlatforms.includes(root.platform) ? root.platform : "";
+    if (!state.browsePlatform) {
       state.volume = null;
       state.path = [];
       state.selected.clear();
-      await loadFolder();
+      applyListing(root);
+      return;
+    }
+    const home = root.browser ? (root.browser.home || "~") : (state.data?.config.browserHomes?.[state.browsePlatform] || "~");
+    const location = await post("peer/" + peer.id + "/resolve-folder", home);
+    if (sequence !== state.browseSerial) return;
+    const listing = await requestFolder(peer, location.volume, location.path);
+    if (sequence !== state.browseSerial) return;
+    state.volume = location.volume;
+    state.path = location.path;
+    state.selected.clear();
+    state.browseNotice = "";
+    applyListing(listing);
+  } catch (error) {
+    if (sequence !== state.browseSerial) return;
+    state.volume = null;
+    state.path = [];
+    state.selected.clear();
+    if (root) {
+      state.browseNotice = "Home is unavailable. " + error.message;
+      applyListing(root);
+    } else {
+      state.browseProfile = null;
+      state.browseNotice = "";
+      state.browser = {error: error.message};
+      renderBrowser();
     }
   }
 }
@@ -336,15 +363,15 @@ async function goToPath(path, fromEditor = false) {
   try {
     const location = await post("peer/" + peer.id + "/resolve-folder", path);
     if (!current()) return;
-    const listing = await requestFolder(peer, location.volume, location.path);
+    const listing = await requestFolder(peer, location.volume, location.path, "", "");
     if (!current()) return;
     state.volume = location.volume;
     state.path = location.path;
     state.selected.clear();
-    state.browser = listing;
+    resetFind();
     state.browseNotice = "";
     closePathEditor();
-    renderBrowser();
+    applyListing(listing);
   } catch (error) {
     if (current()) throw error;
   }
@@ -352,6 +379,7 @@ async function goToPath(path, fromEditor = false) {
 
 function goFolder(volume, path) {
   closePathEditor();
+  resetFind();
   state.volume = volume;
   state.path = path;
   state.browseNotice = "";
@@ -380,9 +408,7 @@ async function loadFolder(after = "") {
       for (const entry of listing.entries || []) if (!entries.has(entry.name)) entries.set(entry.name, entry);
       listing.entries = [...entries.values()];
     }
-    if (!state.volume) state.browsePlatform = browserPlatforms.includes(listing.platform) ? listing.platform : "";
-    state.browser = listing;
-    renderBrowser();
+    applyListing(listing);
     return listing;
   } catch (error) {
     if (sequence !== state.browseSerial) return;
@@ -390,6 +416,41 @@ async function loadFolder(after = "") {
     else state.browser = {error: error.message};
   }
   renderBrowser();
+}
+
+function resetFind() {
+  clearTimeout(findTimer);
+  state.browseQuery = "";
+  byId("browse-find").value = "";
+}
+
+function findFolder(value) {
+  clearTimeout(findTimer);
+  state.browseQuery = value;
+  state.selected.clear();
+  ++state.browseSerial;
+  state.browser = {loading: true};
+  renderBrowser();
+  findTimer = setTimeout(() => loadFolder(), 180);
+}
+
+async function applyBrowserEdit(action, item, control) {
+  const peer = selectedPeer();
+  control.disabled = true;
+  try {
+    await post("peer/" + peer.id + "/browse-edit", {action, item});
+    if (selectedPeer()?.id !== peer.id) return;
+    if (action === "hide" && item.volume === state.volume?.id && item.path.length === state.path.length + 1 &&
+        state.path.every((segment, i) => item.path[i] === segment)) {
+      state.selected.delete(item.path.at(-1));
+    }
+    clearTimeout(findTimer);
+    await loadFolder();
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    control.disabled = false;
+  }
 }
 
 function updateFetchButton() {
@@ -412,6 +473,11 @@ function renderBrowser() {
   notice.textContent = state.browseNotice;
   notice.hidden = !state.browseNotice;
   byId("browse-home").hidden = !online(peer) || !state.browsePlatform;
+  byId("browse-set-home").hidden = !online(peer) || !state.browseProfile?.canManage || !state.volume || !listing?.entries;
+  byId("browse-reset-home").hidden = !online(peer) || !state.browseProfile?.canManage || !state.browseProfile?.home;
+  byId("browse-tools").hidden = !online(peer) || !state.browseProfile;
+  byId("browse-show-hidden").checked = state.showHidden;
+  byId("browse-find").placeholder = state.volume ? "Find in folder" : "Find volumes";
   byId("refresh").hidden = !online(peer);
   updateFetchButton();
   if (!peer) {
@@ -431,7 +497,10 @@ function renderBrowser() {
       const volumes = [...listing.volumes].sort((a, b) =>
         volumeOrder.compare(a.name, b.name) * (state.volumeDescending ? -1 : 1));
       renderFiles(panel, volumes, true);
-    } else panel.append(emptyElement("No volumes visible", "Check volume visibility on the sharing device or go directly to a folder."));
+    } else if (state.browseQuery.trim()) {
+      panel.append(emptyElement("No matches", "Try a different name or show hidden volumes."));
+    } else panel.append(emptyElement("No volumes visible", state.browseProfile
+      ? "Show hidden volumes or go directly to a folder." : "Go directly to a folder if you know its path."));
   } else if (listing?.entries?.length) {
     if (state.browsePlatform && state.sort === "size") {
       panel.append(node("p", "browse-note", "Folders are sorted by name. Files are sorted by size."));
@@ -446,7 +515,8 @@ function renderBrowser() {
       }));
     }
   } else if (listing) {
-    panel.append(emptyElement("This folder is empty", "There are no readable files or folders here."));
+    if (state.browseQuery.trim()) panel.append(emptyElement("No matches", "Try a different name or show hidden items."));
+    else panel.append(emptyElement("This folder is empty", "There are no visible files or folders here."));
   }
 }
 
@@ -454,6 +524,7 @@ function renderFiles(panel, entries, volumes) {
   const scroll = node("div", "scroll-table");
   const table = node("table", volumes ? "file-table volume-table" : "file-table");
   const heading = node("tr");
+  const canManage = state.browseProfile?.canManage;
   const selectAll = node("input");
   selectAll.type = "checkbox";
   selectAll.setAttribute("aria-label", "Select all displayed files and folders");
@@ -502,6 +573,11 @@ function renderFiles(panel, entries, volumes) {
     } else header.textContent = label;
     heading.append(header);
   }
+  if (canManage) {
+    const actions = node("th", "file-actions", "Visibility");
+    actions.scope = "col";
+    heading.append(actions);
+  }
   const head = node("thead");
   head.append(heading);
   table.append(head);
@@ -537,11 +613,26 @@ function renderFiles(panel, entries, volumes) {
     if (volumes) label.append(button(item.name, "text-button", () => goFolder(item, [])));
     else if (item.folder) label.append(button(item.name, "text-button", () => goFolder(state.volume, [...state.path, item.name])));
     else label.append(node("span", "", item.name));
+    if (item.hidden) label.append(node("small", "hidden-path-label", "Hidden"));
     name.append(label);
     const modified = item.modified ? new Date(item.modified).toLocaleString() : "—";
     if (volumes) row.append(name);
     else row.append(check, name, node("td", "size", item.folder ? "—" : byteText(item.size)),
       node("td", "date", modified));
+    if (canManage) {
+      const ref = volumes ? {volume: item.id, path: []} : {volume: state.volume.id, path: [...state.path, item.name]};
+      const actions = node("td", "file-actions");
+      const label = item.hidden ? "Show" : "Hide";
+      const change = button(label, "text-button", (event) => applyBrowserEdit(label.toLowerCase(), ref, event.currentTarget));
+      change.setAttribute("aria-label", label + " " + item.name);
+      actions.append(change);
+      if (volumes && item.visibility && item.visibility !== "auto") {
+        const automatic = button("Automatic", "text-button", (event) => applyBrowserEdit("auto", ref, event.currentTarget));
+        automatic.setAttribute("aria-label", "Use automatic visibility for " + item.name);
+        actions.append(automatic);
+      }
+      row.append(actions);
+    }
     body.append(row);
   }
   table.append(body);
@@ -779,6 +870,8 @@ function openAccess() {
   state.accessPeer = peer.id;
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
+  byId("access-browse").checked = peer.read && !!peer.manageBrowsing;
+  byId("access-browse").disabled = !peer.read;
   byId("access-update").checked = peer.update;
   byId("direct-address").value = peer.directAddress || "";
   byId("direct-issue").textContent = peer.directIssue || "";
@@ -792,6 +885,7 @@ async function saveAccess(remove) {
   try {
     await post("peer/" + state.accessPeer, {
       read: byId("access-read").checked, update: byId("access-update").checked, remove,
+      manageBrowsing: byId("access-browse").checked,
       directAddress: byId("direct-address").value,
     });
     byId("access-dialog").close();
@@ -958,49 +1052,11 @@ async function installPeerUpdate(event) {
   }
 }
 
-let browserVolumeRequest = 0;
-
-async function loadBrowserVolumeSettings() {
-  const request = ++browserVolumeRequest;
-  const panel = byId("browser-volumes");
-  panel.textContent = "Loading volumes…";
-  try {
-    const volumes = await api("browser-volumes");
-    if (request !== browserVolumeRequest) return;
-    panel.replaceChildren();
-    if (!volumes?.length) panel.textContent = "No local volumes are available.";
-    for (const volume of volumes || []) {
-      const row = node("label", "volume-setting");
-      const select = node("select");
-      select.setAttribute("aria-label", "Visibility of " + volume.name);
-      select.dataset.volume = volume.id;
-      select.dataset.initial = volume.preference;
-      for (const [value, label] of [
-        ["auto", volume.hiddenByDefault ? "Automatic (hidden)" : "Automatic (shown)"],
-        ["show", "Show"], ["hide", "Hide"],
-      ]) {
-        const option = node("option", "", label);
-        option.value = value;
-        select.append(option);
-      }
-      select.value = volume.preference;
-      row.append(node("span", "", volume.name), select);
-      panel.append(row);
-    }
-  } catch (error) {
-    if (request === browserVolumeRequest) panel.textContent = error.message;
-  }
-}
-
 function openSettings() {
   if (!state.data) return;
   const config = state.data.config;
   byId("device-name").value = config.name;
   byId("receive-dir").value = config.receiveDir;
-  for (const platform of browserPlatforms) byId("home-" + platform).value = config.browserHomes?.[platform] || "";
-  byId("browser-volumes").replaceChildren();
-  ++browserVolumeRequest;
-  if (byId("browser-settings").open) loadBrowserVolumeSettings();
   byId("relay-address").value = config.relayAddress;
   byId("relay-password").value = "";
   byId("relay-password").placeholder = config.hasRelayPassword ? "Saved password" : "Use relay default";
@@ -1054,17 +1110,12 @@ async function saveSettings(test) {
 }
 
 function settingsInput() {
-  const homes = Object.fromEntries(browserPlatforms.map((platform) => [platform, byId("home-" + platform).value]));
-  const volumes = Object.fromEntries(Array.from(byId("browser-volumes").querySelectorAll("select"))
-    .filter((select) => select.value !== select.dataset.initial)
-    .map((select) => [select.dataset.volume, select.value]));
   return {
     name: byId("device-name").value, receiveDir: byId("receive-dir").value,
     relayAddress: byId("relay-address").value, relayPassword: byId("relay-password").value,
     clearPassword: byId("clear-password").checked, autoStart: byId("auto-start").checked,
     askPairing: byId("pairing-mode").value === "ask",
     githubToken: byId("github-token").value, clearGitHubToken: byId("clear-github-token").checked,
-    browser: {homes, volumes},
   };
 }
 
@@ -1236,6 +1287,11 @@ byId("copy-invite").addEventListener("click", async () => {
   }
 });
 byId("access-open").addEventListener("click", openAccess);
+byId("access-read").addEventListener("change", (event) => {
+  const edit = byId("access-browse");
+  edit.disabled = !event.currentTarget.checked;
+  if (edit.disabled) edit.checked = false;
+});
 byId("add-my-peers").addEventListener("click", openEnrollment);
 byId("enroll-save").addEventListener("click", sendEnrollment);
 byId("pair-request").addEventListener("click", () => {
@@ -1261,11 +1317,6 @@ byId("update-results").addEventListener("click", () => byId("batch-update-dialog
 byId("batch-update-retry").addEventListener("click", () => startPeerUpdateBatch(true));
 byId("unpair").addEventListener("click", () => saveAccess(true));
 byId("settings-open").addEventListener("click", openSettings);
-byId("browser-settings").addEventListener("toggle", (event) => {
-  if (event.currentTarget.open && byId("settings-dialog").open && !byId("browser-volumes").hasChildNodes()) {
-    loadBrowserVolumeSettings();
-  }
-});
 const settingsDialog = byId("settings-dialog");
 let pressedSettingsBackdrop = false;
 function isSettingsBackdrop(event) {
@@ -1296,6 +1347,26 @@ byId("refresh").addEventListener("click", () => {
   loadFolder();
 });
 byId("browse-home").addEventListener("click", () => goHome());
+byId("browse-set-home").addEventListener("click", (event) => {
+  if (state.volume) applyBrowserEdit("set-home", {volume: state.volume.id, path: state.path}, event.currentTarget);
+});
+byId("browse-reset-home").addEventListener("click", (event) => {
+  applyBrowserEdit("reset-home", undefined, event.currentTarget);
+});
+byId("browse-show-hidden").addEventListener("change", (event) => {
+  state.showHidden = event.currentTarget.checked;
+  if (!state.showHidden) state.selected.clear();
+  clearTimeout(findTimer);
+  loadFolder();
+});
+byId("browse-find").addEventListener("input", (event) => findFolder(event.currentTarget.value));
+byId("browse-find").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && event.currentTarget.value) {
+    event.preventDefault();
+    event.currentTarget.value = "";
+    findFolder("");
+  }
+});
 byId("go-path-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -1318,6 +1389,13 @@ byId("go-path").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]") || !online(selectedPeer())) return;
+  if (state.browseProfile && (event.ctrlKey || event.metaKey) && !event.altKey &&
+      !event.shiftKey && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    byId("browse-find").focus();
+    byId("browse-find").select();
+    return;
+  }
   if (state.native && state.browsePlatform && event.ctrlKey && !event.altKey && event.key.toLowerCase() === "l") {
     event.preventDefault();
     openPathEditor();

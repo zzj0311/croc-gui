@@ -23,8 +23,92 @@ type browserHomes struct {
 }
 
 type browserPreferences struct {
-	Homes   browserHomes      `json:"homes"`
-	Volumes map[string]string `json:"volumes,omitempty"`
+	Homes              browserHomes      `json:"homes"`
+	Home               string            `json:"home,omitempty"`
+	Volumes            map[string]string `json:"volumes,omitempty"`
+	HiddenPaths        map[string]bool   `json:"hiddenPaths,omitempty"`
+	VisibilityRevision uint64            `json:"visibilityRevision,omitempty"`
+}
+
+type browserProfile struct {
+	Home      string `json:"home,omitempty"`
+	CanManage bool   `json:"canManage"`
+}
+
+type browserEdit struct {
+	Action string   `json:"action"`
+	Item   *fileRef `json:"item,omitempty"`
+}
+
+const maxBrowserPaths = 4096
+
+func (s *store) editBrowser(ctx context.Context, requester string, tree fileTree, req browserEdit) error {
+	canManage := func(cfg settings) bool {
+		p := cfg.Peers[requester]
+		return p.Read && p.ManageBrowsing
+	}
+	denied := errors.New("the sharing device must grant Full read access and Manage browsing")
+	if !canManage(s.snapshot()) {
+		return denied
+	}
+	var path string
+	if req.Action != "reset-home" {
+		if req.Item == nil {
+			return errors.New("choose a file, folder, or volume")
+		}
+		file, info, location, err := tree.open(*req.Item)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		switch req.Action {
+		case "set-home":
+			if !info.IsDir() || !browsePathSyntax(runtime.GOOS, location) {
+				return errors.New("choose a folder to use as Home")
+			}
+			path = location
+		case "show", "hide", "auto":
+			if req.Action == "auto" && len(req.Item.Path) != 0 {
+				return errors.New("automatic visibility only applies to volumes")
+			}
+			if len(req.Item.Path) != 0 {
+				path = browserPathKey(file, location)
+			}
+		default:
+			return errors.New("unknown browser preference")
+		}
+	} else if req.Item != nil {
+		return errors.New("reset Home without a folder")
+	}
+	return s.update(func(cfg *settings) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !canManage(*cfg) {
+			return denied
+		}
+		browser := &cfg.Browser
+		switch req.Action {
+		case "set-home", "reset-home":
+			browser.Home = path
+		case "show", "hide", "auto":
+			switch {
+			case req.Action == "auto":
+				delete(browser.Volumes, req.Item.Volume)
+			case len(req.Item.Path) == 0:
+				browser.Volumes[req.Item.Volume] = req.Action
+			case req.Action == "hide":
+				browser.HiddenPaths[path] = true
+			default:
+				delete(browser.HiddenPaths, path)
+			}
+			if len(browser.HiddenPaths) > maxBrowserPaths || len(browser.Volumes) > maxBrowserPaths {
+				return errors.New("too many saved visibility preferences")
+			}
+			browser.VisibilityRevision++
+		}
+		return nil
+	})
 }
 
 type browseVolume struct {
@@ -154,16 +238,22 @@ type browseCursor struct {
 }
 
 // request.After stays a plain filename for dashboards that omit the sort.
-func browseOrder(req listRequest) (func(entry, entry) int, *browseCursor, error) {
-	if req.Sort == "" {
+func browseOrder(req listRequest, revision uint64) (func(entry, entry) int, *browseCursor, error) {
+	if req.Sort == "" && req.Query == "" && !req.ShowHidden {
 		return func(a, b entry) int { return cmp.Compare(a.Name, b.Name) }, nil, nil
+	}
+	if req.Sort == "" {
+		req.Sort = "name"
 	}
 	if req.Sort != "name" && req.Sort != "size" && req.Sort != "modified" {
 		return nil, nil, errors.New("invalid folder sort")
 	}
 	after := req.After
 	req.After = ""
-	scope, _ := json.Marshal(req)
+	scope, _ := json.Marshal(struct {
+		listRequest
+		Revision uint64
+	}{req, revision})
 	cursor := &browseCursor{Scope: sha256.Sum256(scope)}
 	if after != "" {
 		var saved browseCursor

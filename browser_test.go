@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,12 +44,12 @@ func TestBrowseSortAcrossPages(t *testing.T) {
 		for _, desc := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s-descending-%t", column, desc), func(t *testing.T) {
 				req := listRequest{fileRef: ref, Sort: column, Descending: desc}
-				first, err := tree.list(t.Context(), req)
+				first, err := tree.list(t.Context(), req, browserPreferences{})
 				if err != nil || len(first.Entries) != pageSize || first.Next == "" {
 					t.Fatalf("first page has %d entries and cursor %t: %v", len(first.Entries), first.Next != "", err)
 				}
 				req.After = first.Next
-				second, err := tree.list(t.Context(), req)
+				second, err := tree.list(t.Context(), req, browserPreferences{})
 				if err != nil || len(second.Entries) != 12 || second.Next != "" {
 					t.Fatalf("second page has %d entries and cursor %t: %v", len(second.Entries), second.Next != "", err)
 				}
@@ -80,13 +82,13 @@ func TestBrowseSortAcrossPages(t *testing.T) {
 					}
 				}
 				req.Descending = !req.Descending
-				if _, err := tree.list(t.Context(), req); err == nil {
+				if _, err := tree.list(t.Context(), req, browserPreferences{}); err == nil {
 					t.Fatal("accepted a cursor from a different sort order")
 				}
 			})
 		}
 	}
-	legacy, err := tree.list(t.Context(), listRequest{fileRef: ref})
+	legacy, err := tree.list(t.Context(), listRequest{fileRef: ref}, browserPreferences{})
 	if err != nil || len(legacy.Entries) != pageSize || legacy.Next != legacy.Entries[pageSize-1].Name {
 		t.Fatalf("legacy listing lost its filename cursor: %v", err)
 	}
@@ -134,7 +136,7 @@ func TestResolveBrowserHomeAndPaths(t *testing.T) {
 }
 
 func TestBrowseNaturalNameOrdering(t *testing.T) {
-	order, _, err := browseOrder(listRequest{Sort: "name"})
+	order, _, err := browseOrder(listRequest{Sort: "name"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +229,210 @@ func TestAutomaticVolumeVisibility(t *testing.T) {
 	} {
 		if got := hideVolumeByDefault(item.os, item.path); got != item.hide {
 			t.Errorf("%s %s hidden=%t, want %t", item.os, item.path, got, item.hide)
+		}
+	}
+}
+
+func TestSharedBrowseLayoutSurvivesRestartAndNewPairing(t *testing.T) {
+	host, editor, reader := testStore(t), testStore(t), testStore(t)
+	pairStores(t, host, editor, true)
+	tree := fileTree{stateDir: host.dir}
+	parent := t.TempDir()
+	folder := filepath.Join(parent, "Shared home")
+	hidden := filepath.Join(parent, "Private notes.txt")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hidden, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parentRef, folderRef, hiddenRef := fileReference(t, parent), fileReference(t, folder), fileReference(t, hidden)
+	request := func(peerID, method string, req any) (any, error) {
+		t.Helper()
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := &jobs{ctx: t.Context(), store: host, tree: tree}
+		return manager.handleRPC(&session{peer: peerID}, method, data)
+	}
+	access := func(body string) {
+		t.Helper()
+		a := &api{store: host, jobs: &jobs{}}
+		req := httptest.NewRequest(http.MethodPost, "/api/peer/"+editor.id, strings.NewReader(body))
+		req.SetPathValue("id", editor.id)
+		res := httptest.NewRecorder()
+		a.peer(res, req)
+		if res.Code != http.StatusNoContent {
+			t.Fatalf("could not save access: %s", res.Body.String())
+		}
+	}
+	setHome := browserEdit{Action: "set-home", Item: &folderRef}
+	if _, err := request(editor.id, "browse-edit", setHome); err == nil {
+		t.Fatal("Full read access alone allowed changing Home")
+	}
+	access(`{"read":true,"manageBrowsing":true}`)
+	access(`{"read":true}`) // A legacy dashboard leaves the grant unspecified.
+	if _, err := request(editor.id, "browse-edit", browserEdit{Action: "set-home", Item: &hiddenRef}); err == nil {
+		t.Fatal("a regular file was accepted as Home")
+	}
+	for _, edit := range []browserEdit{setHome, {Action: "hide", Item: &folderRef}, {Action: "hide", Item: &hiddenRef}} {
+		if _, err := request(editor.id, "browse-edit", edit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var err error
+	host, err = openStore(host.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairStores(t, host, reader, true)
+	got, err := request(reader.id, "list", listRequest{fileRef: parentRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := got.(listing)
+	if page.Browser == nil || page.Browser.CanManage || filepath.Base(page.Browser.Home) != filepath.Base(folder) || len(page.Entries) != 0 {
+		t.Fatalf("unexpected default layout for the new peer: %+v", page)
+	}
+	got, err = request(reader.id, "list", listRequest{fileRef: parentRef, ShowHidden: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := got.(listing).Entries
+	if len(entries) != 2 || !entries[0].Folder || !entries[0].Hidden || !entries[1].Hidden {
+		t.Fatalf("Show hidden did not reveal both paths: %+v", entries)
+	}
+	if _, err := request(reader.id, "resolve-folder", page.Browser.Home); err != nil {
+		t.Fatal("hiding a folder prevented direct navigation", err)
+	}
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := request(reader.id, "resolve-folder", page.Browser.Home); err == nil {
+		t.Fatal("an unavailable Home was resolved")
+	}
+	if _, err := request(reader.id, "browse-edit", browserEdit{Action: "reset-home"}); err == nil {
+		t.Fatal("a newly paired reader reset the shared Home")
+	}
+	if _, err := request(editor.id, "browse-edit", browserEdit{Action: "show", Item: &hiddenRef}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := request(editor.id, "browse-edit", browserEdit{Action: "reset-home"}); err != nil || host.snapshot().Browser.Home != "" {
+		t.Fatalf("could not restore the account Home: %v", err)
+	}
+	access(`{"read":false,"manageBrowsing":true}`)
+	if host.snapshot().Peers[editor.id].ManageBrowsing {
+		t.Fatal("Manage browsing survived loss of Full read access")
+	}
+	if _, err := request(editor.id, "browse-edit", setHome); err == nil {
+		t.Fatal("a revoked editor could change Home")
+	}
+}
+
+func TestBrowseSearchFiltersBeforePagination(t *testing.T) {
+	root := t.TempDir()
+	for i := 1; i <= pageSize+4; i++ {
+		name := fmt.Sprintf("report%d.txt", i)
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folder := filepath.Join(root, "Z Report folder")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tree := fileTree{stateDir: t.TempDir()}
+	ref := fileReference(t, root)
+	file, _, location, err := tree.open(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(browserPathKey(file, location), "report254.txt")
+	_ = file.Close()
+	prefs := browserPreferences{HiddenPaths: map[string]bool{key: true}, VisibilityRevision: 1}
+	search := func(req listRequest) listing {
+		t.Helper()
+		result, err := tree.list(t.Context(), req, prefs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	req := listRequest{fileRef: ref, Query: "REPORT252", Sort: "name"}
+	if page := search(req); len(page.Entries) != 1 || page.Entries[0].Name != "report252.txt" {
+		t.Fatalf("missing a match beyond the first page: %+v", page.Entries)
+	}
+	req.Query = "REPORT254"
+	if page := search(req); len(page.Entries) != 0 {
+		t.Fatal("normal search revealed a hidden result")
+	}
+	req.ShowHidden = true
+	if page := search(req); len(page.Entries) != 1 || !page.Entries[0].Hidden {
+		t.Fatalf("search did not flag the revealed result: %+v", page.Entries)
+	}
+	req.Query, req.Descending = "report", true
+	first := search(req)
+	if len(first.Entries) != pageSize || !first.Entries[0].Folder || first.Entries[1].Name != "report254.txt" {
+		t.Fatalf("search did not keep folders first and sort descending: %+v", first.Entries[:min(2, len(first.Entries))])
+	}
+	req.After = first.Next
+	if next := search(req); len(next.Entries) != 5 || next.Entries[len(next.Entries)-1].Name != "report1.txt" {
+		t.Fatalf("unexpected second search page: %+v", next.Entries)
+	}
+	prefs.VisibilityRevision++
+	if _, err := tree.list(t.Context(), req, prefs); err == nil {
+		t.Fatal("a stale cursor survived a visibility change")
+	}
+}
+
+func TestBrowseVolumeVisibilityCanReturnToAutomatic(t *testing.T) {
+	host, editor := testStore(t), testStore(t)
+	pairStores(t, host, editor, true)
+	tree := fileTree{stateDir: host.dir}
+	ref := fileReference(t, t.TempDir())
+	ref.Path = nil
+	paths := host.snapshot().Browser.volumeList(localVolumes())
+	initial := true
+	for _, v := range paths {
+		if v.ID == ref.Volume {
+			initial = v.visible()
+		}
+	}
+	if err := host.update(func(cfg *settings) error {
+		p := cfg.Peers[editor.id]
+		p.ManageBrowsing = true
+		cfg.Peers[editor.id] = p
+		cfg.Browser.Volumes[ref.Volume] = "hide"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	findVolume := func(showHidden bool) *volume {
+		t.Helper()
+		page, err := tree.list(t.Context(), listRequest{ShowHidden: showHidden}, host.snapshot().Browser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range page.Volumes {
+			if v.ID == ref.Volume {
+				return &v
+			}
+		}
+		return nil
+	}
+	if findVolume(false) != nil {
+		t.Fatal("normal browsing showed a volume hidden by the old settings")
+	}
+	if v := findVolume(true); v == nil || !v.Hidden || v.Visibility != "hide" {
+		t.Fatalf("Show hidden lost the existing volume override: %+v", v)
+	}
+	for _, action := range []string{"show", "auto"} {
+		if err := host.editBrowser(t.Context(), editor.id, tree, browserEdit{Action: action, Item: &ref}); err != nil {
+			t.Fatal(err)
+		}
+		if v := findVolume(true); v == nil || v.Visibility != action || v.Hidden != (action == "auto" && !initial) {
+			t.Fatalf("unexpected volume after %s: %+v", action, v)
 		}
 	}
 }

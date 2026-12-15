@@ -22,7 +22,9 @@ Inactive partials expire seven days after the last attempt stops. Use **Transfer
 
 To copy between two peers, pair your dashboard with both devices and pair the two devices with each other. Browse the source, select files or folders, and choose **Copy to…**. The source sends straight to the destination’s receive folder. The dashboard shows progress and can cancel or retry the copy. Closing it leaves the two peers transferring. This works in the web dashboard with `--no-tray`, including when both peers run in WSL. Update your dashboard and the source to a release with **Copy to…** support.
 
-Remote files opens at the peer’s home folder. Set Windows, Linux, and macOS Home paths in **Settings → File browsing**, or leave them blank to use each peer’s account home. Use the breadcrumb to enter an absolute folder path or `~`, and use **Volumes** to browse from a drive root. In the sharing device’s settings, **Browse volumes** controls which drives appear to peers. Hidden volumes can still be reached by path with full read access.
+Remote files opens at the sharing device’s account home until it has a shared Home. On the sharing device, grant **Manage browsing** under **Manage access** to let a paired dashboard use **Set as Home** and change the visibility of files, folders, or volumes. Every peer with **Full read access** uses the saved layout. Turn on **Show hidden** to show hidden entries. Hidden locations remain reachable by path.
+
+Use **Find**, `Ctrl+F`, or `Cmd+F` to search names in the current folder or Volumes view, including entries beyond the first page. Use the breadcrumb to enter an absolute folder path or `~`, or select **Volumes** to browse a drive root.
 
 LAN discovery uses mDNS on the local segment. Direct transfers use the companion's TCP connection and temporary croc file-data ports. If the receiver cannot reach the sender's file-data ports, an up-to-date receiver can host the ports and let the sender connect outbound. This supports one-way paths such as WSL behind NAT. If neither direction works, Croc GUI can use the configured relay. Use the private-network firewall rules for the two executables on Windows.
 

@@ -47,6 +47,7 @@ type deviceView struct {
 	Paired         bool   `json:"paired"`
 	Read           bool   `json:"read"`
 	Update         bool   `json:"update"`
+	ManageBrowsing bool   `json:"manageBrowsing,omitempty"`
 	DirectAddress  string `json:"directAddress,omitempty"`
 	DirectIssue    string `json:"directIssue,omitempty"`
 }
@@ -114,6 +115,7 @@ func (a *api) makeHandler(native bool) http.Handler {
 	mux.HandleFunc("POST /api/peer-updates", a.startPeerUpdateBatch)
 	mux.HandleFunc("POST /api/peer/{id}/list", a.list)
 	mux.HandleFunc("POST /api/peer/{id}/resolve-folder", a.resolveFolder)
+	mux.HandleFunc("POST /api/peer/{id}/browse-edit", a.editBrowser)
 	mux.HandleFunc("POST /api/peer/{id}/fetch", a.fetch)
 	mux.HandleFunc("GET /api/peer/{id}/copy-targets", a.copyTargets)
 	mux.HandleFunc("POST /api/peer/{id}/copy", a.copy)
@@ -252,7 +254,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		data.Pairing = a.pairing.views()
 	}
 	for id, p := range cfg.Peers {
-		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update}
+		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update, ManageBrowsing: p.ManageBrowsing}
 		view.DirectAddress, view.DirectIssue = p.DirectAddress, a.links.directStatus(id)
 		if s := a.links.current(id, ""); s != nil {
 			view.Status, view.ControlAdapter = string(s.route), s.adapter
@@ -310,6 +312,7 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 				return errors.New("the device exchange key has changed")
 			}
 			p.Read, p.Update = saved.Read, saved.Update
+			p.ManageBrowsing = saved.ManageBrowsing
 			p.DirectAddress = saved.DirectAddress
 		} else {
 			p.Read, p.Update = req.Read == nil || *req.Read, req.Update == nil || *req.Update
@@ -322,10 +325,11 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Read          bool    `json:"read"`
-		Update        *bool   `json:"update"`
-		Remove        bool    `json:"remove"`
-		DirectAddress *string `json:"directAddress,omitempty"`
+		Read           bool    `json:"read"`
+		Update         *bool   `json:"update"`
+		ManageBrowsing *bool   `json:"manageBrowsing,omitempty"`
+		Remove         bool    `json:"remove"`
+		DirectAddress  *string `json:"directAddress,omitempty"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -347,6 +351,12 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			delete(cfg.Peers, id)
 		} else {
 			p.Read = req.Read
+			if req.ManageBrowsing != nil {
+				p.ManageBrowsing = *req.ManageBrowsing
+			}
+			if !p.Read {
+				p.ManageBrowsing = false
+			}
 			if req.DirectAddress != nil {
 				p.DirectAddress = *req.DirectAddress
 			}
@@ -432,6 +442,9 @@ func (a *api) settings(w http.ResponseWriter, r *http.Request) {
 				} else {
 					cfg.Browser.Volumes[id] = preference
 				}
+			}
+			if len(req.Browser.Volumes) > 0 {
+				cfg.Browser.VisibilityRevision++
 			}
 			if len(cfg.Browser.Volumes) > 4096 {
 				return errors.New("too many saved volume preferences")
@@ -525,6 +538,17 @@ func (a *api) resolveFolder(w http.ResponseWriter, r *http.Request) {
 	var result folderLocation
 	err := a.links.call(ctx, r.PathValue("id"), "resolve-folder", path, &result)
 	reply(w, result, err)
+}
+
+func (a *api) editBrowser(w http.ResponseWriter, r *http.Request) {
+	var req browserEdit
+	if !decode(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	err := a.links.call(ctx, r.PathValue("id"), "browse-edit", req, nil)
+	reply(w, nil, err)
 }
 
 func (a *api) fetch(w http.ResponseWriter, r *http.Request) {

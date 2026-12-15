@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -28,9 +29,11 @@ const (
 )
 
 type volume struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Path string `json:"-"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Path       string `json:"-"`
+	Hidden     bool   `json:"hidden,omitempty"`
+	Visibility string `json:"visibility,omitempty"`
 }
 
 func localVolumes() []volume {
@@ -54,6 +57,8 @@ type listRequest struct {
 	After      string `json:"after"`
 	Sort       string `json:"sort,omitempty"`
 	Descending bool   `json:"descending,omitempty"`
+	Query      string `json:"query,omitempty"`
+	ShowHidden bool   `json:"showHidden,omitempty"`
 }
 
 type entry struct {
@@ -61,13 +66,15 @@ type entry struct {
 	Folder   bool      `json:"folder"`
 	Size     int64     `json:"size"`
 	Modified time.Time `json:"modified"`
+	Hidden   bool      `json:"hidden,omitempty"`
 }
 
 type listing struct {
-	Volumes  []volume `json:"volumes,omitempty"`
-	Entries  []entry  `json:"entries"`
-	Next     string   `json:"next,omitempty"`
-	Platform string   `json:"platform,omitempty"`
+	Volumes  []volume        `json:"volumes,omitempty"`
+	Entries  []entry         `json:"entries"`
+	Next     string          `json:"next,omitempty"`
+	Platform string          `json:"platform,omitempty"`
+	Browser  *browserProfile `json:"browser,omitempty"`
 }
 
 type fileTree struct {
@@ -200,11 +207,26 @@ func (tree fileTree) openChild(parent *os.File, name, path string, parentInfo os
 	return file, info, nil
 }
 
-func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error) {
-	if req.Volume == "" && len(req.Path) == 0 {
-		return listing{Volumes: localVolumes(), Platform: runtime.GOOS}, nil
+func (tree fileTree) list(ctx context.Context, req listRequest, prefs browserPreferences) (listing, error) {
+	if len(req.Query) > 1024 {
+		return listing{}, errors.New("search text is too long")
 	}
-	order, cursor, err := browseOrder(req)
+	fold := cases.Fold()
+	query := fold.String(norm.NFC.String(strings.TrimSpace(req.Query)))
+	matches := func(name string) bool {
+		return query == "" || strings.Contains(fold.String(norm.NFC.String(name)), query)
+	}
+	if req.Volume == "" && len(req.Path) == 0 {
+		result := listing{Platform: runtime.GOOS}
+		for _, v := range prefs.volumeList(localVolumes()) {
+			if (req.ShowHidden || v.visible()) && matches(v.Name) {
+				v.volume.Hidden, v.volume.Visibility = !v.visible(), v.Preference
+				result.Volumes = append(result.Volumes, v.volume)
+			}
+		}
+		return result, nil
+	}
+	order, cursor, err := browseOrder(req, prefs.VisibilityRevision)
 	if err != nil {
 		return listing{}, err
 	}
@@ -215,6 +237,10 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 	defer file.Close()
 	if !info.IsDir() {
 		return listing{}, errors.New("choose a folder to browse")
+	}
+	key := path
+	if len(prefs.HiddenPaths) != 0 {
+		key = browserPathKey(file, path)
 	}
 	items := make([]entry, 0, pageSize)
 	count := 0
@@ -229,15 +255,16 @@ func (tree fileTree) list(ctx context.Context, req listRequest) (listing, error)
 				return listing{}, errors.New("folder contains too many entries to list")
 			}
 			name := item.Name()
+			hidden := len(prefs.HiddenPaths) != 0 && prefs.HiddenPaths[filepath.Join(key, name)]
 			if (cursor == nil && name <= req.After) || !localComponent(name) || protectedName(name) ||
-				item.Type()&os.ModeSymlink != 0 {
+				item.Type()&os.ModeSymlink != 0 || hidden && !req.ShowHidden || !matches(name) {
 				continue
 			}
 			// Open metadata relative to the directory already checked above.
 			child, itemInfo, err := tree.openChild(file, name, filepath.Join(path, name), info)
 			if err == nil {
 				_ = child.Close()
-				candidate := entry{name, itemInfo.IsDir(), itemInfo.Size(), itemInfo.ModTime()}
+				candidate := entry{Name: name, Folder: itemInfo.IsDir(), Size: itemInfo.Size(), Modified: itemInfo.ModTime(), Hidden: hidden}
 				if cursor == nil || cursor.Last.Name == "" || order(candidate, cursor.Last) > 0 {
 					items = append(items, candidate)
 				}

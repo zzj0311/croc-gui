@@ -85,6 +85,9 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .go-path { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
 .go-path input { flex: 1; min-width: 0; }
 .browse-note { color: var(--muted); font-size: .79rem; margin: 0; padding: 8px 17px; }
+.browse-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 17px; border-bottom: 1px solid var(--line); font-size: .84rem; }
+.browse-tools input[type="search"] { min-width: 125px; width: min(260px, 100%); padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; color: inherit; background: var(--paper); font: inherit; }
+.browse-tools .check { margin: 0; }
 .sort-button { display: inline-flex; align-items: center; gap: 5px; }
 .text-button { background: transparent; border: 0; border-radius: 3px; text-align: left; padding: 3px; color: #315e3f; font-weight: 600; overflow-wrap: anywhere; }
 .text-button:hover { text-decoration: underline; }
@@ -99,6 +102,9 @@ main { width: 100%; max-width: 1440px; margin-inline: auto; padding: clamp(22px,
 .file-table tbody tr:hover { background: #f7faf4; }
 .file-table td.size, .file-table td.date { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .79rem; }
 .file-name { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+.file-table .file-actions { width: 1%; text-align: right; white-space: nowrap; }
+.file-actions button + button { margin-left: 10px; }
+.hidden-path-label { color: var(--muted); font-size: .72rem; }
 .file-icon { color: #748476; flex: none; font-size: .99rem; }
 .load-more { margin: 11px 17px; }
 .transfer { display: grid; grid-template-columns: 33px minmax(0, 1fr) auto; align-items: start; gap: 11px; border-bottom: 1px solid #ecf0eb; padding: 14px 17px; }
@@ -115,10 +121,6 @@ dialog::backdrop { background: #18282080; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .dialog-head h2 { font-size: 1.25rem; }
 dialog p { color: var(--muted); line-height: 1.45; font-size: .86rem; }
-.browser-settings summary { cursor: pointer; font-weight: 600; }
-dialog .volume-setting { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.volume-setting span { overflow-wrap: anywhere; }
-dialog .volume-setting select { width: auto; flex-shrink: 0; }
 dialog label:not(.check) { display: block; margin: 12px 0 4px; font-size: .81rem; font-weight: 600; }
 dialog select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font: inherit; }
 #pair-permissions { margin-top: 12px; }

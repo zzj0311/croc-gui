@@ -155,14 +155,21 @@ func openChild(parent *os.File, name string) (*os.File, error) {
 }
 
 func sameWindowsName(handle windows.Handle, name string) bool {
+	path, ok := windowsHandlePath(handle)
+	return ok && strings.EqualFold(filepath.Base(path), name)
+}
+
+func windowsHandlePath(handle windows.Handle) (string, bool) {
 	buf := make([]uint16, 512)
 	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
 	if err == nil && n >= uint32(len(buf)) && n < 65536 {
 		buf = make([]uint16, n+1)
 		n, err = windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
 	}
-	return err == nil && n < uint32(len(buf)) &&
-		strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:n])), name)
+	if err != nil || n == 0 || n >= uint32(len(buf)) {
+		return "", false
+	}
+	return windows.UTF16ToString(buf[:n]), true
 }
 
 // Windows can give the local picker an 8.3 alias. Expand it before the

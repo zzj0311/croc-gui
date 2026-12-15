@@ -108,7 +108,7 @@ func TestFileTreeListsReadsAndExcludesPrivateData(t *testing.T) {
 	_ = os.Symlink(path, filepath.Join(root, "symlink"))
 	tree := fileTree{stateDir: s.dir}
 	ref := fileReference(t, root)
-	result, err := tree.list(t.Context(), listRequest{fileRef: ref})
+	result, err := tree.list(t.Context(), listRequest{fileRef: ref}, browserPreferences{})
 	if err != nil {
 		t.Fatal(err)
 	}
