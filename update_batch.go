@@ -106,16 +106,8 @@ func (a *api) runPeerUpdateBatch(latest func(context.Context, string) (githubRel
 	lookup, cancel := context.WithTimeout(ctx, 20*time.Second)
 	release, lookupErr := latest(lookup, token)
 	cancel()
-	packages := make(map[string]peerUpdatePackage)
 	resolve := func(ctx context.Context, info remoteUpdateInfo) (updateView, peerUpdatePackage, error) {
-		if saved, ok := packages[info.Platform]; ok && newerRelease(info.Installed, saved.version) {
-			return updateView{Installed: info.Installed, Latest: saved.version, Available: true, Cached: true}, saved, nil
-		}
-		view, pkg, err := a.cachedPeerRelease(ctx, info, "", token, release, lookupErr)
-		if err == nil && view.Available {
-			packages[info.Platform] = pkg
-		}
-		return view, pkg, err
+		return a.cachedPeerRelease(ctx, info, "", token, release, lookupErr)
 	}
 	for index, row := range a.batchView().Peers {
 		if ctx.Err() != nil {

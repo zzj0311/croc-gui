@@ -3,10 +3,67 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
+
+func resolveStatePath(path string) (string, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	handle, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, windowsReadSharing, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		parent := filepath.Dir(path)
+		if parent != path {
+			resolved, err := resolveStatePath(parent)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(resolved, filepath.Base(path)), nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	resolved, ok := windowsHandlePath(handle)
+	if !ok {
+		return "", errors.New("could not resolve the app data directory")
+	}
+	resolved = strings.TrimPrefix(resolved, `\\?\`)
+	drive := filepath.VolumeName(resolved)
+	if len(drive) != 2 || drive[1] != ':' {
+		return "", errors.New("the app data directory must be on a local drive")
+	}
+	name, err = windows.UTF16PtrFromString(drive + string(filepath.Separator))
+	if err != nil {
+		return "", err
+	}
+	switch windows.GetDriveType(name) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK:
+		return resolved, nil
+	default:
+		return "", errors.New("the app data directory must be on a local drive")
+	}
+}
+
+func showStartupError(err error) {
+	if errors.Is(err, alreadyRunning) {
+		return
+	}
+	title, _ := windows.UTF16PtrFromString("Croc GUI could not start")
+	message, convertErr := windows.UTF16PtrFromString(err.Error())
+	if convertErr == nil {
+		dialog := windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+		_, _, _ = dialog.Call(0, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), 0x00010010)
+	}
+}
 
 func lockInstance(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)

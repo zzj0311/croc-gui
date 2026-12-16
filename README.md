@@ -53,11 +53,11 @@ Updates use the public [Croc GUI releases](https://github.com/zzj0311/croc-gui/r
 
 To allow a paired computer to trigger an update, select it on the receiving device and enable **Manage access → Allow remote updates**. On the controlling computer, select the receiving device, then choose **Update device → Install latest and restart**. Starting with v0.2.7 on both devices, the controller downloads and caches the package for the receiver's OS and architecture, and sends it over croc. The receiver verifies the GitHub Actions attestation and archive checksum offline. Save any GitHub token on the controller. Older peers use their existing GitHub updater to get to v0.2.7.
 
-The cache keeps the latest downloaded package per platform. When GitHub is unreachable or rate-limited, the controller can still deliver a verified cached version that is newer than the receiving device. Finish active transfers on the peer before installing.
+The update cache keeps one release version across platforms. When GitHub is unreachable or rate-limited, the controller can still deliver a verified, unexpired package that is newer than the receiving device. Finish active transfers on the peer before installing.
 
 Choose **Update online peers** in the Devices sidebar to update the currently connected paired devices one at a time. The batch keeps running after the dashboard closes. Open **Update results** to see which devices restarted into the update. Devices with active transfers are skipped and can be retried after their transfers finish.
 
-Interrupted GitHub downloads are kept for up to seven days. Use **Resume download** in Settings or **Update device** to continue. After a restart, Croc GUI waits for you to resume. It checks the release again and verifies the completed archive before installing or sending it.
+Complete packages expire seven days after download. Interrupted downloads expire seven days after their last progress. Use **Resume download** in Settings or **Update device** to continue. After a restart, Croc GUI waits for you to resume. It checks the release again and verifies the completed archive before installing or sending it.
 
 ## Build
 

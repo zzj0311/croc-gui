@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const cachedUpdateMetadata = "release.json"
@@ -18,6 +19,7 @@ type peerUpdatePackage struct {
 	version string
 	archive updateArchive
 	source  string // The controller's cached payload directory.
+	release func()
 }
 
 func (a *api) cachedPeerUpdate(ctx context.Context, info remoteUpdateInfo, expected string) (updateView, peerUpdatePackage, error) {
@@ -34,17 +36,25 @@ func (a *api) cachedPeerRelease(ctx context.Context, info remoteUpdateInfo, expe
 	if _, ok := stableVersion(info.Installed); !ok {
 		return view, peerUpdatePackage{}, errors.New("the device did not report a stable installed version")
 	}
-	dir := filepath.Join(a.store.dir, "update-cache", info.Platform)
+	root := a.store.dir
+	dir := filepath.Join(root, "update-cache", info.Platform)
 	if lookupErr != nil {
-		cached := findCachedUpdate(dir, info)
-		if cached.version == "" {
+		version, unpin, err := pinCachedPeerUpdate(root, info.Platform)
+		if err != nil {
 			return view, peerUpdatePackage{}, lookupErr
 		}
-		view.Latest = cached.version
-		if expected != "" && cached.version != expected {
+		cached, err := loadCachedUpdate(dir, info.Platform, version)
+		if err != nil || !newerRelease(info.Installed, version) {
+			unpin()
+			return view, peerUpdatePackage{}, lookupErr
+		}
+		view.Latest = version
+		if expected != "" && version != expected {
+			unpin()
 			return view, peerUpdatePackage{}, errUpdateSelectionChanged
 		}
 		view.Available, view.Cached = true, true
+		cached.release = unpin
 		return view, cached, nil
 	}
 	view.Latest = release.Tag
@@ -54,35 +64,35 @@ func (a *api) cachedPeerRelease(ctx context.Context, info remoteUpdateInfo, expe
 	if !newerRelease(info.Installed, release.Tag) {
 		return view, peerUpdatePackage{}, nil
 	}
+	unpin, err := pinUpdatePackage(root, release.Tag, filepath.Join(dir, release.Tag))
+	if err != nil {
+		return view, peerUpdatePackage{}, err
+	}
 	cached, err := loadCachedUpdate(dir, info.Platform, release.Tag)
 	if err == nil {
 		view.Available, view.Cached = true, true
+		cached.release = unpin
 		return view, cached, nil
 	}
-	cached, err = downloadCachedUpdate(ctx, dir, info.Platform, release, token, a.store.dir)
-	view.Available = err == nil
-	return view, cached, err
-}
-
-func findCachedUpdate(dir string, info remoteUpdateInfo) peerUpdatePackage {
-	entries, _ := os.ReadDir(dir)
-	var latest peerUpdatePackage
-	for _, entry := range entries {
-		version := entry.Name()
-		if !entry.IsDir() || !newerRelease(info.Installed, version) ||
-			(latest.version != "" && !newerRelease(latest.version, version)) {
-			continue
-		}
-		if cached, err := loadCachedUpdate(dir, info.Platform, version); err == nil {
-			latest = cached
-		}
+	cached, err = downloadCachedUpdate(ctx, root, dir, info.Platform, release, token)
+	if err != nil {
+		unpin()
+		return view, peerUpdatePackage{}, err
 	}
-	return latest
+	cached.release = unpin
+	view.Available = true
+	return view, cached, nil
 }
 
 func loadCachedUpdate(dir, platform, version string) (peerUpdatePackage, error) {
 	var result peerUpdatePackage
 	dir = filepath.Join(dir, version)
+	payload := filepath.Join(dir, "payload")
+	if !updateDirectory(filepath.Dir(filepath.Dir(dir))) || !updateDirectory(filepath.Dir(dir)) ||
+		!updateDirectory(dir) || !updateDirectory(payload) ||
+		updateExpired(updateFileTime(filepath.Join(payload, platform+".zip")), time.Now()) {
+		return result, os.ErrNotExist
+	}
 	file, err := os.Open(filepath.Join(dir, cachedUpdateMetadata))
 	if err != nil {
 		return result, err
@@ -99,11 +109,11 @@ func loadCachedUpdate(dir, platform, version string) (peerUpdatePackage, error) 
 	if err != nil {
 		return result, err
 	}
-	result.version, result.source = version, filepath.Join(dir, "payload")
+	result.version, result.source = version, payload
 	return result, result.archive.verifyFile(filepath.Join(result.source, platform+".zip"))
 }
 
-func downloadCachedUpdate(ctx context.Context, dir, platform string, release githubRelease, token string, roots ...string) (peerUpdatePackage, error) {
+func downloadCachedUpdate(ctx context.Context, root, dir, platform string, release githubRelease, token string) (peerUpdatePackage, error) {
 	var result peerUpdatePackage
 	manifestAsset, manifestOK := findReleaseAsset(release, updateManifestName, maxUpdateManifest)
 	bundleAsset, bundleOK := findReleaseAsset(release, updateBundleName, maxUpdateBundle)
@@ -111,13 +121,17 @@ func downloadCachedUpdate(ctx context.Context, dir, platform string, release git
 	if !manifestOK || !bundleOK || !zipOK {
 		return result, errors.New("GitHub does not have a verified peer update package for this device")
 	}
+	if err := makePrivateDir(filepath.Dir(dir)); err != nil {
+		return result, err
+	}
 	if err := makePrivateDir(dir); err != nil {
 		return result, err
 	}
-	stage, err := os.MkdirTemp(dir, ".download-")
+	stage, unpinStage, err := newPeerCacheStage(root, dir, release.Tag)
 	if err != nil {
 		return result, err
 	}
+	defer unpinStage()
 	defer os.RemoveAll(stage)
 	for _, part := range []struct {
 		asset releaseAsset
@@ -145,10 +159,6 @@ func downloadCachedUpdate(ctx context.Context, dir, platform string, release git
 	if err := os.Mkdir(payload, 0700); err != nil {
 		return result, err
 	}
-	root := dir
-	if len(roots) > 0 {
-		root = roots[0]
-	}
 	if err := downloadReleaseArchive(ctx, root, release.Tag, zipAsset, token, filepath.Join(payload, zipAsset.Name)); err != nil {
 		return result, err
 	}
@@ -165,12 +175,6 @@ func downloadCachedUpdate(ctx context.Context, dir, platform string, release git
 	}
 	if err := os.Rename(stage, destination); err != nil {
 		return result, err
-	}
-	entries, _ := os.ReadDir(dir)
-	for _, entry := range entries {
-		if entry.IsDir() && newerRelease(entry.Name(), release.Tag) {
-			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
-		}
 	}
 	result.version, result.source = release.Tag, filepath.Join(destination, "payload")
 	return result, nil

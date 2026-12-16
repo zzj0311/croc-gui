@@ -77,6 +77,9 @@ func main() {
 			os.Exit(serviceRestartCode)
 		}
 		_, _ = fmt.Fprintln(os.Stderr, err)
+		if !opt.NoTray {
+			showStartupError(err)
+		}
 		os.Exit(1)
 	}
 }
@@ -87,6 +90,13 @@ func run(parent context.Context, opt options) error {
 	dir, err := filepath.Abs(opt.StateDir)
 	if err != nil {
 		return err
+	}
+	dir, err = resolveStatePath(dir)
+	if err != nil {
+		return fmt.Errorf("open app data directory: %w", err)
+	}
+	if filepath.Dir(dir) == dir {
+		return errors.New("choose an app data directory inside the drive")
 	}
 	if err := makePrivateDir(dir); err != nil {
 		return err
@@ -184,6 +194,9 @@ func runDashboard(ctx context.Context, quit context.CancelFunc, a *api, listener
 		return err
 	}
 	defer os.Remove(launcherPath)
+	if a.jobs.binary != "" {
+		go a.cleanUpdateInstallers(ctx)
+	}
 	err := runWindow()
 	quit()
 	return err

@@ -157,6 +157,9 @@ func (a *api) updatePeer(ctx context.Context, peer string, resolve peerUpdateRes
 	if err != nil || !view.Available {
 		return view, err
 	}
+	if pkg.release != nil {
+		defer pkg.release()
+	}
 	// A busy target or a revoked grant can change while GitHub is downloading.
 	platform := info.Platform
 	info, err = a.probePeerUpdate(ctx, peer)

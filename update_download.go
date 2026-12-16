@@ -116,12 +116,13 @@ func partialUpdateViews(root string) []updateDownload {
 			downloadFlights.Unlock()
 			continue
 		}
-		downloadFlights.Unlock()
 		r, ok := readDownloadRecord(dir)
-		if !ok || time.Since(r.Updated) > savedPartialLifetime {
+		if !ok || updateExpired(updateDownloadTime(dir, r), time.Now()) {
+			downloadFlights.Unlock()
 			continue
 		}
 		n, err := archivePartSize(filepath.Join(dir, "archive.part"))
+		downloadFlights.Unlock()
 		if err != nil || n > r.Asset.Size || (n == 0 && !r.RetryAt.After(time.Now())) {
 			continue
 		}
@@ -134,28 +135,9 @@ func partialUpdateViews(root string) []updateDownload {
 	return views
 }
 
-func pruneUpdateDownloads(root string, now time.Time) {
-	base := filepath.Join(root, "update-downloads")
-	entries, _ := os.ReadDir(base)
-	for _, entry := range entries {
-		if !entry.IsDir() || !validHex(entry.Name(), 64) {
-			continue
-		}
-		dir := filepath.Join(base, entry.Name())
-		downloadFlights.Lock()
-		if downloadFlights.items[dir] == nil {
-			if r, ok := readDownloadRecord(dir); ok && now.Sub(r.Updated) >= savedPartialLifetime {
-				_ = os.RemoveAll(dir)
-			}
-		}
-		downloadFlights.Unlock()
-	}
-}
-
 type assetRequest func(context.Context, http.Header) (*http.Response, error)
 
 func downloadReleaseArchive(ctx context.Context, root, version string, asset releaseAsset, token, dest string) error {
-	pruneUpdateDownloads(root, time.Now())
 	url := githubReleaseAPI + "assets/" + strconv.FormatInt(asset.ID, 10)
 	return resumeReleaseArchive(ctx, root, version, asset, dest, func(ctx context.Context, h http.Header) (*http.Response, error) {
 		return releaseRequest(ctx, url, "application/octet-stream", token, h)
@@ -164,6 +146,15 @@ func downloadReleaseArchive(ctx context.Context, root, version string, asset rel
 
 func resumeReleaseArchive(ctx context.Context, root, version string, asset releaseAsset, dest string, request assetRequest) error {
 	dir := filepath.Join(root, "update-downloads", downloadKey(version, asset))
+	release, err := pinUpdatePackage(root, version, dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return copyReleaseArchive(ctx, dir, version, asset, dest, request)
+}
+
+func copyReleaseArchive(ctx context.Context, dir, version string, asset releaseAsset, dest string, request assetRequest) error {
 	part := filepath.Join(dir, "archive.part")
 	archive := updateArchive{Size: asset.Size, SHA256: assetSHA(asset)}
 	downloadFlights.Lock()
@@ -179,7 +170,7 @@ func resumeReleaseArchive(ctx context.Context, root, version string, asset relea
 			}
 		}
 		// Reacquire before copying so cleanup cannot remove the verified archive.
-		return resumeReleaseArchive(ctx, root, version, asset, dest, request)
+		return copyReleaseArchive(ctx, dir, version, asset, dest, request)
 	}
 	flight = &downloadFlight{done: make(chan struct{}), view: updateDownload{
 		Version: version, Platform: strings.TrimSuffix(asset.Name, ".zip"), Total: asset.Size, State: "downloading",
@@ -192,12 +183,16 @@ func resumeReleaseArchive(ctx context.Context, root, version string, asset relea
 		close(flight.done)
 		downloadFlights.Unlock()
 	}()
+	if err := makePrivateDir(filepath.Dir(dir)); err != nil {
+		flight.err = err
+		return err
+	}
 	if err := makePrivateDir(dir); err != nil {
 		flight.err = err
 		return err
 	}
 	r, ok := readDownloadRecord(dir)
-	if !ok || time.Since(r.Updated) >= savedPartialLifetime {
+	if !ok || updateExpired(updateDownloadTime(dir, r), time.Now()) {
 		if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
 			flight.err = err
 			return err
@@ -228,7 +223,12 @@ func resumeReleaseArchive(ctx context.Context, root, version string, asset relea
 	if err := writeNewUpdateFile(dest, f, 0600, asset.Size); err != nil {
 		return err
 	}
-	return archive.verifyFile(dest)
+	if err := archive.verifyFile(dest); err != nil {
+		return err
+	}
+	// A copy into the peer cache has the same expiry as the original bytes.
+	written := updateDownloadTime(dir, r)
+	return os.Chtimes(dest, written, written)
 }
 
 func strongETag(s string) string {

@@ -103,7 +103,7 @@ func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 	}
 	m.restoreReceives()
 	_, _ = m.cleanRetained(time.Now(), false)
-	pruneUpdateDownloads(s.dir, time.Now())
+	pruneUpdateCache(s.dir, time.Now())
 	m.previews.prune(time.Now(), s.snapshot().Peers)
 	m.restoreJobs(time.Now())
 	go m.reap()
@@ -249,7 +249,7 @@ func (m *jobs) reap() {
 			return
 		case now := <-ticker.C:
 			_, _ = m.cleanRetained(now, false)
-			pruneUpdateDownloads(m.store.dir, now)
+			pruneUpdateCache(m.store.dir, now)
 			m.previews.prune(now, m.store.snapshot().Peers)
 			var dirs []string
 			m.mu.Lock()

@@ -12,6 +12,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func resolveStatePath(path string) (string, error) { return path, nil }
+
+func showStartupError(_ error) {}
+
 func lockInstance(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {

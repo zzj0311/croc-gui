@@ -19,6 +19,7 @@ type installUpdate struct {
 	Staging     string
 	App         string
 	RestartArgs []string
+	Tracked     bool
 }
 
 type updateMove struct {
@@ -131,14 +132,23 @@ func stageUpdate(m *jobs, prepareArchive func(string) error) (installUpdate, str
 	if err != nil {
 		return installUpdate{}, "", err
 	}
-	spec := installUpdate{StateDir: m.store.dir, Staging: private, App: app, RestartArgs: m.restartArgs}
+	spec := installUpdate{StateDir: m.store.dir, Staging: private, App: app, RestartArgs: m.restartArgs, Tracked: true}
 	parent, _, err := spec.destinations()
 	if err != nil {
 		_ = os.RemoveAll(private)
 		return installUpdate{}, "", err
 	}
-	staging, err := os.MkdirTemp(parent, ".crocgui-update-")
+	staging := filepath.Join(parent, ".crocgui-update-"+strings.TrimPrefix(filepath.Base(private), "request-"))
+	spec.Staging = staging
+	data, err := json.Marshal(spec)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(private, "update.json"), data, 0600)
+	}
 	if err != nil {
+		_ = os.RemoveAll(private)
+		return installUpdate{}, "", err
+	}
+	if err := os.Mkdir(staging, 0700); err != nil {
 		_ = os.RemoveAll(private)
 		return installUpdate{}, "", errors.New("Croc GUI cannot write to its installation folder")
 	}
@@ -149,7 +159,9 @@ func stageUpdate(m *jobs, prepareArchive func(string) error) (installUpdate, str
 			_ = os.RemoveAll(private)
 		}
 	}()
-	spec.Staging = staging
+	if err := os.WriteFile(filepath.Join(staging, ".update-attempt"), nil, 0600); err != nil {
+		return installUpdate{}, "", err
+	}
 	archive := filepath.Join(private, "release.zip")
 	if err := prepareArchive(archive); err != nil {
 		return installUpdate{}, "", err
@@ -175,13 +187,6 @@ func stageUpdate(m *jobs, prepareArchive func(string) error) (installUpdate, str
 		if err := writeNewUpdateFile(worker, input, 0700, info.Size()); err != nil {
 			return installUpdate{}, "", err
 		}
-	}
-	data, err := json.Marshal(spec)
-	if err != nil {
-		return installUpdate{}, "", err
-	}
-	if err := os.WriteFile(filepath.Join(private, "update.json"), data, 0600); err != nil {
-		return installUpdate{}, "", err
 	}
 	success = true
 	return spec, worker, nil
@@ -223,8 +228,10 @@ func applyUpdateMode(request string, restart bool) error {
 		return err
 	}
 	defer func() {
-		_ = os.Remove(request)
-		if !restart {
+		if !spec.Tracked {
+			_ = os.Remove(request)
+		}
+		if !restart && !spec.Tracked {
 			_ = os.Remove(filepath.Dir(request))
 		}
 	}()
@@ -232,6 +239,16 @@ func applyUpdateMode(request string, restart bool) error {
 	if err != nil || filepath.Dir(spec.Staging) != parent ||
 		!strings.HasPrefix(filepath.Base(spec.Staging), ".crocgui-update-") {
 		return errors.New("invalid staged update")
+	}
+	if spec.Tracked {
+		if !spec.ownsStaging(filepath.Dir(request), parent) {
+			return errors.New("invalid update request directory")
+		}
+		worker, err := lockInstance(filepath.Join(filepath.Dir(request), "installer.lock"))
+		if err != nil {
+			return err
+		}
+		defer worker.Close()
 	}
 	if err := spec.checkFiles(); err != nil {
 		return err
@@ -251,14 +268,17 @@ func applyUpdateMode(request string, restart bool) error {
 		return errors.New("the running app did not quit for the update")
 	}
 	err = replaceInstall(spec.Staging, moves)
-	_ = lock.Close()
 	note := "Croc GUI was updated."
 	if err != nil {
 		note = "Croc GUI could not install the update. Check installation folder permissions."
 	} else {
+		if spec.Tracked {
+			_ = os.WriteFile(filepath.Join(filepath.Dir(request), "installed"), nil, 0600)
+		}
 		_ = os.RemoveAll(spec.Staging)
 	}
 	_ = os.WriteFile(filepath.Join(spec.StateDir, "update-status"), []byte(note), 0600)
+	_ = lock.Close()
 	if !restart {
 		return err
 	}
