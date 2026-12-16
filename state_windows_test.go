@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -25,8 +24,13 @@ func TestWindowsStateDirectoryFollowsLocalJunction(t *testing.T) {
 	}
 	defer os.Remove(alias)
 	resolved, err := resolveStatePath(alias)
-	if err != nil || !strings.EqualFold(resolved, target) {
+	if err != nil || !updateDirectory(resolved) {
 		t.Fatalf("resolve app-data junction: %q (%v)", resolved, err)
+	}
+	original, originalErr := os.Stat(target)
+	physical, physicalErr := os.Stat(resolved)
+	if originalErr != nil || physicalErr != nil || !os.SameFile(original, physical) {
+		t.Fatalf("resolved a different app-data directory: %q (%v, %v)", resolved, originalErr, physicalErr)
 	}
 	if err := makePrivateDir(resolved); err != nil {
 		t.Fatal(err)
