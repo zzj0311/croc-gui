@@ -16,11 +16,12 @@ import (
 )
 
 type placementView struct {
-	Folder string `json:"folder"`
-	Path   string `json:"path,omitempty"`
-	State  string `json:"state"`
-	Error  string `json:"error,omitempty"`
-	Moved  bool   `json:"moved"`
+	Folder      string `json:"folder"`
+	Path        string `json:"path,omitempty"`
+	State       string `json:"state"`
+	Error       string `json:"error,omitempty"`
+	Moved       bool   `json:"moved"`
+	Unavailable bool   `json:"unavailable,omitempty"`
 }
 
 type placementCommit struct {
@@ -46,6 +47,7 @@ type filePlacement struct {
 	Remove                                 *placementOriginal
 	Updated                                time.Time
 	busy                                   bool
+	cancel                                 context.CancelFunc
 }
 
 type placementRequest struct {
@@ -210,12 +212,19 @@ func (m *jobs) listSaveFolders(ctx context.Context, ref fileRef, after string) (
 }
 
 func (m *jobs) placementAction(ctx context.Context, origin string, req placementRequest) (any, error) {
-	if !validHex(req.ID, 32) || !validHex(req.Source, 64) || !m.placementAllowed(origin) {
-		return nil, errors.New("the destination has not granted remote Save to access")
+	if !validHex(req.ID, 32) || !validHex(req.Source, 64) {
+		return nil, errors.New("invalid Save to transfer")
 	}
 	key := placementKey(origin, req.Source, req.ID)
 	m.mu.Lock()
 	p := m.placements[key]
+	if !m.placementAllowed(origin) {
+		m.mu.Unlock()
+		if p != nil && req.Action == "status" {
+			return placementView{Unavailable: true, Error: "The destination has not granted remote Save to access."}, nil
+		}
+		return nil, errors.New("the destination has not granted remote Save to access")
+	}
 	m.mu.Unlock()
 	if p == nil {
 		return nil, errors.New("waiting for the destination to accept this transfer")
@@ -239,6 +248,13 @@ func (m *jobs) placementAction(ctx context.Context, origin string, req placement
 			view.State = "saving"
 		}
 		return view, nil
+	}
+	if req.Action == "cancel" && m.placementAllowed(origin) {
+		if p.cancel == nil || p.State != "saving" {
+			return nil, errors.New("there is no cancellable save for this transfer")
+		}
+		p.cancel()
+		return p.placementView, nil
 	}
 	if req.Action != "set" || !m.placementAllowed(origin) {
 		return nil, errors.New("Save to is unavailable")
@@ -380,28 +396,36 @@ func (m *jobs) startPlacementLocked(key string, p *filePlacement) {
 		return
 	}
 	p.busy, p.State = true, "saving"
+	m.wakeChangedLocked()
+	ctx, cancel := context.WithCancel(m.ctx)
+	p.cancel = cancel
 	from, target, stamp := p.Current, p.Folder, p.Stamp
 	move := p.Path != ""
 	m.workerLocked(func() {
-		err := m.placeFiles(key, p, from, target, stamp, move)
+		defer cancel()
+		err := m.placeFiles(ctx, key, p, from, target, stamp, move)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		p.busy = false
+		p.busy, p.cancel = false, nil
+		m.wakeChangedLocked()
 		if err != nil {
 			p.State, p.Error = "save-failed", err.Error()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				p.Error = "Save cancelled. Choose Save to to try again."
+			}
 			_ = m.persistPlacement(key, p)
 		}
 	})
 }
 
-func (m *jobs) placeFiles(key string, p *filePlacement, from, target, stamp string, move bool) error {
+func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, from, target, stamp string, move bool) error {
 	if !m.placementAllowed(p.Origin) && (move || target != p.Default) {
 		return errors.New("remote Save to access was revoked")
 	}
 	if !move && !p.ownsStage() {
 		return errors.New("the verified transfer staging folder is unavailable")
 	}
-	folder, original, err := m.saveFolder(m.ctx, target)
+	folder, original, err := m.saveFolder(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -409,7 +433,7 @@ func (m *jobs) placeFiles(key string, p *filePlacement, from, target, stamp stri
 		return errors.New("choose a destination outside the original transfer folder")
 	}
 	output := filepath.Join(folder, p.Name)
-	currentStamp, err := placementStamp(m.ctx, from)
+	currentStamp, err := placementStamp(ctx, from)
 	if err != nil || currentStamp != stamp {
 		return errors.New("the original transfer folder has changed")
 	}
@@ -418,12 +442,15 @@ func (m *jobs) placeFiles(key string, p *filePlacement, from, target, stamp stri
 		return errors.New("the original transfer folder was replaced")
 	}
 	commit := func(candidate, snapshot string, remove *placementOriginal) error {
-		_, info, err := m.saveFolder(m.ctx, folder)
+		_, info, err := m.saveFolder(ctx, folder)
 		if err != nil || !os.SameFile(original, info) {
 			return errors.New("the destination folder changed while saving")
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		m.store.mu.RLock()
 		defer m.store.mu.RUnlock()
 		if (move || target != p.Default) && p.Origin != m.store.id && !m.store.settings.Peers[p.Origin].SaveTo {
@@ -466,13 +493,13 @@ func (m *jobs) placeFiles(key string, p *filePlacement, from, target, stamp stri
 			return err
 		}
 		payload := filepath.Join(stage, "payload")
-		if err := copyPlacement(m.ctx, from, payload); err != nil {
+		if err := copyPlacement(ctx, from, payload); err != nil {
 			return err
 		}
-		if sourceStamp, err := placementStamp(m.ctx, from); err != nil || sourceStamp != stamp {
+		if sourceStamp, err := placementStamp(ctx, from); err != nil || sourceStamp != stamp {
 			return errors.New("the original transfer folder changed during the copy")
 		}
-		copyStamp, err := placementStamp(m.ctx, payload)
+		copyStamp, err := placementStamp(ctx, payload)
 		if err != nil {
 			return err
 		}

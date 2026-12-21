@@ -801,7 +801,18 @@ function renderTransfers() {
       label.append(node("small", "", device + " · " + (save.path || save.folder)));
     }
     if (save?.state === "saving") label.append(node("small", "", "Saving…"));
-    if (save?.error) label.append(node("p", "field-message", save.error));
+    if (save?.error && (!save.unavailable || save.requested)) label.append(node("p", "field-message", save.error));
+    if (save?.state === "saving") {
+      actions.append(button("Cancel save", "button secondary", async () => {
+        try {
+          await saveToCall(job, "cancel");
+          save.checked = 0;
+          await refreshSaveTo();
+        } catch (err) {
+          tell(err.message);
+        }
+      }));
+    }
     if (job.canSaveTo && !save?.moved && !save?.unavailable && job.state !== "cancelled" && job.state !== "failed") {
       const change = button("Save to…", "button secondary", () => showSaveTo(job));
       change.disabled = save?.state === "saving";
@@ -848,6 +859,7 @@ async function refreshSaveTo() {
       } catch (err) {
         view = {...before, unavailable: /uses its default folder|not granted remote Save to/.test(err.message)};
       }
+      view.requested = before?.requested;
       const checked = Date.now();
       changed ||= JSON.stringify({...before, checked}) !== JSON.stringify({...view, checked});
       saveToViews.set(job.id, {...view, checked});
@@ -877,8 +889,8 @@ async function showSaveTo(job) {
       if (saveToDialog !== request || !dialog.open) return;
       byId("save-to-path").value = view.folder || "";
       byId("save-to-message").textContent = view.error || (view.path ? "Choose a folder to move the saved files." : "");
-      byId("save-to-apply").disabled = view.moved || view.state === "saving";
-      byId("save-to-browse").disabled = view.moved || view.state === "saving";
+      byId("save-to-apply").disabled = view.moved || view.unavailable || view.state === "saving";
+      byId("save-to-browse").disabled = view.moved || view.unavailable || view.state === "saving";
       return;
     } catch (err) {
       if (saveToDialog !== request || !dialog.open) return;
@@ -936,7 +948,7 @@ byId("save-to-form").addEventListener("submit", async event => {
   byId("save-to-apply").disabled = true;
   try {
     const view = await saveToCall(request.job, "set", byId("save-to-path").value.trim());
-    saveToViews.set(request.job.id, {...view, checked: Date.now()});
+    saveToViews.set(request.job.id, {...view, checked: Date.now(), requested: true});
     if (saveToDialog === request) byId("save-to-dialog").close();
     renderTransfers();
   } catch (err) {

@@ -19,6 +19,11 @@ func (m *jobs) wakeChangedLocked() {
 
 func (m *jobs) sleepNeededLocked(now time.Time) (bool, time.Time) {
 	var until time.Time
+	for _, placement := range m.placements {
+		if placement.busy {
+			return true, time.Time{}
+		}
+	}
 	for _, j := range m.items {
 		if j.Kind == "copy" {
 			expiry := j.copyConfirmed.Add(copySleepGrace)

@@ -175,7 +175,28 @@ func TestSaveToGrantPlacementAndOneCompletedMove(t *testing.T) {
 	if _, err := m.placementAction(t.Context(), source.id, req); err == nil {
 		t.Fatal("a revoked peer could move an already saved file")
 	}
+	status := req
+	status.Action = "status"
+	value, err := m.placementAction(t.Context(), source.id, status)
+	if err != nil || !value.(placementView).Unavailable || value.(placementView).Path != "" {
+		t.Fatalf("the revoked peer could not distinguish denial without learning the path: %+v, %v", value, err)
+	}
 	allowSaveTo(t, dest, source.id, true)
+	cancelled, stop := context.WithCancel(t.Context())
+	defer stop()
+	m.mu.Lock()
+	placement := m.placements[j.saveKey]
+	placement.busy, placement.cancel, placement.State = true, stop, "saving"
+	m.mu.Unlock()
+	cancelRequest := req
+	cancelRequest.Action = "cancel"
+	if _, err := m.placementAction(t.Context(), source.id, cancelRequest); err != nil || cancelled.Err() != context.Canceled {
+		t.Fatalf("the initiating peer did not cancel the save: %v", err)
+	}
+	verifyFile(t, filepath.Join(first.Path, "file.txt"), body)
+	m.mu.Lock()
+	placement.busy, placement.cancel, placement.State = false, nil, "save-failed"
+	m.mu.Unlock()
 	if _, err := m.placementAction(t.Context(), source.id, req); err != nil {
 		t.Fatal(err)
 	}
