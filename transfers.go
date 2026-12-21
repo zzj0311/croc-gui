@@ -48,6 +48,7 @@ type offer struct {
 	DestinationHosted bool            `json:"destinationHosted,omitempty"`
 	PreparedSender    bool            `json:"preparedSender,omitempty"`
 	RouteNote         string          `json:"routeNote,omitempty"`
+	SaveID            string          `json:"saveId,omitempty"`
 }
 
 type jobRequest struct {
@@ -96,6 +97,14 @@ func (m *jobs) handleRPC(s *session, method string, body json.RawMessage) (any, 
 		return nil, errors.New("device is no longer paired")
 	}
 	switch method {
+	case "save-to":
+		var req placementRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, errors.New("invalid Save to request")
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+		defer cancel()
+		return m.placementAction(ctx, s.peer, req)
 	case "ping":
 		return nil, nil
 	case "permissions":
@@ -331,6 +340,11 @@ func (m *jobs) sendAttempt(j *job, setup context.Context, s *session, fellBack, 
 	}
 	if j.Kind == "serve" {
 		req.Fetch = j.remoteID
+	} else if j.updatePackage == nil {
+		req.SaveID = j.continuation()
+		if j.requestedBy != "" {
+			req.SaveID = j.saveKey
+		}
 	}
 	cfg := m.store.snapshot().Relay
 	base := 0
@@ -675,6 +689,27 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 			return errors.New("the previous transfer attempt is still active")
 		}
 	}
+	destination := m.store.snapshot().ReceiveDir
+	if pkg != nil {
+		destination = j.dir
+	} else if j.Kind == "fetch" {
+		if err := m.bindPlacementLocked(j, m.store.id, s.peer, j.continuation(), destination, req.Resume); err != nil {
+			return err
+		}
+	} else if validHex(req.SaveID, 32) {
+		origin := s.peer
+		if req.Resume != nil && req.Resume.Controller != "" {
+			origin = req.Resume.Controller
+		}
+		if m.store.snapshot().Peers[origin].ID != "" {
+			if err := m.bindPlacementLocked(j, origin, s.peer, req.SaveID, destination, req.Resume); err != nil {
+				return err
+			}
+		}
+	}
+	if p := m.placements[j.saveKey]; p != nil {
+		destination = p.Default
+	}
 	ctx, cancel := context.WithCancel(j.ctx)
 	if prepared != nil {
 		delete(m.directReceives, listenerKey)
@@ -698,10 +733,6 @@ func (m *jobs) receiveOffer(s *session, req offer) error {
 		j.FallbackReason = req.FallbackReason
 	}
 	_ = m.persistJobLocked(j)
-	destination := m.store.snapshot().ReceiveDir
-	if pkg != nil {
-		destination = j.dir
-	}
 	m.workerLocked(func() { m.runReceive(j, a, s.route, cfg, endpoint, req, destination) })
 	return nil
 }
@@ -771,6 +802,14 @@ func (m *jobs) runReceive(j *job, a *receiveAttempt, via route, cfg relayConfig,
 }
 
 func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayConfig, endpoint string, req offer, destination string) (string, error) {
+	m.mu.Lock()
+	existing := m.placements[j.saveKey]
+	if existing != nil && existing.Current != "" && existing.Commit == nil {
+		path := existing.Path
+		m.mu.Unlock()
+		return path, nil
+	}
+	m.mu.Unlock()
 	if err := os.MkdirAll(destination, 0700); err != nil {
 		return "", errors.New("the receive folder is unavailable")
 	}
@@ -846,6 +885,13 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 			return "", err
 		}
 	}
+	var stamp string
+	if existing != nil {
+		stamp, err = placementStamp(a.ctx, payload)
+		if err != nil {
+			return "", err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if a.ctx.Err() != nil || j.ctx.Err() != nil || m.store.snapshot().Peers[j.Peer].ID == "" {
@@ -853,6 +899,19 @@ func (m *jobs) receivePayload(j *job, a *receiveAttempt, via route, cfg relayCon
 	}
 	if j.updatePackage != nil && !m.store.snapshot().Peers[j.Peer].Update {
 		return "", errRemoteUpdateDenied
+	}
+	if existing != nil {
+		path, err := m.acceptPlacementLocked(j, payload, stamp)
+		if err != nil {
+			return "", err
+		}
+		if saved != nil {
+			saved.Published, saved.Complete = path, true
+			_ = writePrivateJSON(m.stageRecordPath(j.receiveKey), saved)
+			_ = removeOwnedReceive(saved)
+		}
+		m.finishLocked(j, nil, path)
+		return path, nil
 	}
 	name := time.Now().Format("2006-01-02 150405") + " - " + j.ID[:8]
 	published := filepath.Join(destination, name)

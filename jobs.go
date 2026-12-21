@@ -35,6 +35,7 @@ type jobView struct {
 	Created        time.Time `json:"created"`
 	Message        string    `json:"message,omitempty"`
 	Destination    string    `json:"destination,omitempty"`
+	CanSaveTo      bool      `json:"canSaveTo,omitempty"`
 	Retry          bool      `json:"retry"`
 }
 
@@ -62,6 +63,7 @@ type job struct {
 	copyID        string
 	receiveKey    string
 	persisted     time.Time
+	saveKey       string
 }
 
 type remoteKey struct{ peer, id string }
@@ -86,6 +88,7 @@ type jobs struct {
 	copies         map[remoteKey]copyRecord
 	directReceives map[remoteKey]*directReceive
 	savedStages    map[string]*retainedReceive
+	placements     map[string]*filePlacement
 	closing        bool
 	sleepChanged   chan struct{}
 	sleepDone      chan struct{}
@@ -97,6 +100,7 @@ func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 		ctx: ctx, store: s, tree: fileTree{stateDir: s.dir}, binary: binary, work: work,
 		items: make(map[string]*job), remote: make(map[remoteKey]*job), copies: make(map[remoteKey]copyRecord),
 		savedStages:    make(map[string]*retainedReceive),
+		placements:     make(map[string]*filePlacement),
 		directReceives: make(map[remoteKey]*directReceive),
 		sleepChanged:   make(chan struct{}, 1), sleepDone: make(chan struct{}),
 		previews: newPreviewCache(s.dir),
@@ -106,6 +110,7 @@ func newJobs(ctx context.Context, s *store, binary, work string) *jobs {
 	pruneUpdateCache(s.dir, time.Now())
 	m.previews.prune(time.Now(), s.snapshot().Peers)
 	m.restoreJobs(time.Now())
+	m.restorePlacements()
 	go m.reap()
 	go m.keepAwake(acquireSleepInhibitor)
 	return m
@@ -253,6 +258,7 @@ func (m *jobs) reap() {
 			m.previews.prune(now, m.store.snapshot().Peers)
 			var dirs []string
 			m.mu.Lock()
+			m.reapPlacementsLocked(now)
 			for key, saved := range m.savedStages {
 				if saved.active && now.Sub(saved.Updated) > 30*time.Minute {
 					saved.Updated = now
@@ -384,6 +390,7 @@ func (m *jobs) retry(id string) (jobView, error) {
 			return jobView{}, err
 		}
 		j.Bytes, j.plan, j.refs, j.resumeID = old.Bytes, old.plan, old.refs, old.continuation()
+		j.CanSaveTo = true
 		m.startSenderLocked(j)
 		return j.jobView, nil
 	default:
@@ -414,6 +421,7 @@ func (m *jobs) sendPaths(id string, paths []string) (jobView, error) {
 		return jobView{}, err
 	}
 	j.refs = refs
+	j.CanSaveTo = true
 	m.startSenderLocked(j)
 	return j.jobView, nil
 }
@@ -451,7 +459,9 @@ func (m *jobs) startFetchLocked(id string, refs []fileRef, resumeID string) (job
 		return jobView{}, err
 	}
 	j.refs = slices.Clone(refs)
+	j.CanSaveTo = true
 	j.resumeID = resumeID
+	m.attachPlacementLocked(j, m.store.id, id, j.continuation(), m.store.snapshot().ReceiveDir)
 	if err := m.persistJobLocked(j); err != nil {
 		delete(m.items, j.ID)
 		j.cancel()

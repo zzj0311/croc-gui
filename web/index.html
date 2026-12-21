@@ -118,6 +118,7 @@
     <p id="access-peer"></p>
     <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, preview, fetch, and request copies of readable local files. It can also change the shared Home and hidden paths that other peers see.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
+    <label class="check access-check"><input id="access-save-to" type="checkbox"><span><strong>Allow remote Save to</strong><small>Let this peer choose a writable folder for transfers it starts.</small></span></label>
     <label for="direct-address">Direct address</label>
     <input id="direct-address" placeholder="device.example.net:41773" spellcheck="false">
     <p id="direct-issue" class="muted"></p>
@@ -142,6 +143,20 @@
     <select id="copy-target" disabled></select>
     <p id="copy-message" class="field-message" role="status"></p>
     <div class="dialog-actions"><button type="button" class="button secondary close">Cancel</button><button type="button" class="button primary" id="copy-confirm" disabled>Copy</button></div>
+  </dialog>
+
+  <dialog id="save-to-dialog" aria-labelledby="save-to-title">
+    <div class="dialog-head"><h2 id="save-to-title">Save to</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
+    <p id="save-to-message" class="field-message" role="status"></p>
+    <form id="save-to-form">
+      <label>Destination folder<input id="save-to-path" type="text" autocomplete="off"></label>
+      <div class="dialog-actions">
+        <button type="button" class="button secondary" id="save-to-browse">Browse folders</button>
+        <button type="button" class="button secondary" id="save-to-native" hidden>Choose local folder…</button>
+        <button type="submit" class="button primary" id="save-to-apply">Save to folder</button>
+      </div>
+    </form>
+    <div id="save-to-folders" hidden></div>
   </dialog>
 
   <dialog id="peer-update-dialog" aria-labelledby="peer-update-title">

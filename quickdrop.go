@@ -66,12 +66,13 @@ func (q *quickDrop) queue() {
 }
 
 type desktopControls struct {
-	show      func()
-	hideQuick func()
-	pick      func(bool) ([]string, error)
-	quick     *quickDrop
-	mu        sync.Mutex
-	peer      string
+	pickSaveFolder func() (string, error)
+	show           func()
+	hideQuick      func()
+	pick           func(bool) ([]string, error)
+	quick          *quickDrop
+	mu             sync.Mutex
+	peer           string
 }
 
 func (d *desktopControls) selectPeer(peer string) {

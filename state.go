@@ -38,6 +38,7 @@ type peer struct {
 	Exchange      []byte `json:"exchange"`
 	Read          bool   `json:"read"`
 	Update        bool   `json:"update,omitempty"`
+	SaveTo        bool   `json:"saveTo,omitempty"`
 	DirectAddress string `json:"directAddress,omitempty"`
 }
 

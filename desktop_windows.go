@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func isCrossDeviceMove(err error) bool { return errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) }
+
 func resolveStatePath(path string) (string, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {

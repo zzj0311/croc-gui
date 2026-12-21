@@ -795,6 +795,18 @@ function renderTransfers() {
     }
     if (job.message) label.append(node("p", "field-message", job.message));
     const actions = node("div");
+    const save = saveToViews.get(job.id);
+    if (save?.path || save?.folder) {
+      const device = job.kind === "fetch" ? "This device" : job.kind === "copy" ? destination : peer;
+      label.append(node("small", "", device + " · " + (save.path || save.folder)));
+    }
+    if (save?.state === "saving") label.append(node("small", "", "Saving…"));
+    if (save?.error) label.append(node("p", "field-message", save.error));
+    if (job.canSaveTo && !save?.moved && !save?.unavailable && job.state !== "cancelled" && job.state !== "failed") {
+      const change = button("Save to…", "button secondary", () => showSaveTo(job));
+      change.disabled = save?.state === "saving";
+      actions.append(change);
+    }
     if (!terminal.has(job.state) && job.state !== "cancelling") actions.append(jobButton(job, "Cancel", "cancel"));
     else if (job.destination) {
       const open = jobButton(job, "Open folder", "open");
@@ -807,6 +819,134 @@ function renderTransfers() {
   }
   queue.replaceChildren(fragment);
 }
+
+const saveToViews = new Map();
+let saveToDialog;
+let pollingSaveTo = false;
+const saveToCall = (job, action, folder = "", list) =>
+  post("job/" + job.id + "/save-to", {action, folder, list});
+
+async function refreshSaveTo() {
+  if (pollingSaveTo) return;
+  pollingSaveTo = true;
+  try {
+    const jobs = (state.data?.jobs || []).filter(job => job.canSaveTo);
+    const live = new Set(jobs.map(job => job.id));
+    let changed = false;
+    for (const id of saveToViews.keys()) {
+      if (!live.has(id)) saveToViews.delete(id);
+    }
+    const due = jobs.filter(job => {
+      const previous = saveToViews.get(job.id);
+      return !previous?.moved && Date.now() - (previous?.checked || 0) > (previous?.unavailable ? 20000 : previous?.state === "saved" ? 10000 : 2000);
+    }).slice(0, 8);
+    await Promise.all(due.map(async job => {
+      const before = saveToViews.get(job.id);
+      let view;
+      try {
+        view = await saveToCall(job, "status");
+      } catch (err) {
+        view = {...before, unavailable: /uses its default folder|not granted remote Save to/.test(err.message)};
+      }
+      const checked = Date.now();
+      changed ||= JSON.stringify({...before, checked}) !== JSON.stringify({...view, checked});
+      saveToViews.set(job.id, {...view, checked});
+    }));
+    if (changed) renderTransfers();
+  } finally {
+    pollingSaveTo = false;
+  }
+}
+
+async function showSaveTo(job) {
+  const dialog = byId("save-to-dialog");
+  const target = job.kind === "copy" ? job.target : job.peer;
+  const device = job.kind === "fetch" ? "This device" : state.data.devices.find(d => d.id === target)?.name || "Destination";
+  const request = saveToDialog = {job};
+  byId("save-to-title").textContent = "Save to · " + device;
+  byId("save-to-path").value = saveToViews.get(job.id)?.folder || "";
+  byId("save-to-folders").hidden = true;
+  byId("save-to-native").hidden = job.kind !== "fetch" || !state.native;
+  byId("save-to-apply").disabled = true;
+  byId("save-to-browse").disabled = true;
+  byId("save-to-message").textContent = "Checking the destination…";
+  dialog.showModal();
+  while (saveToDialog === request && dialog.open) {
+    try {
+      const view = await saveToCall(job, "status");
+      if (saveToDialog !== request || !dialog.open) return;
+      byId("save-to-path").value = view.folder || "";
+      byId("save-to-message").textContent = view.error || (view.path ? "Choose a folder to move the saved files." : "");
+      byId("save-to-apply").disabled = view.moved || view.state === "saving";
+      byId("save-to-browse").disabled = view.moved || view.state === "saving";
+      return;
+    } catch (err) {
+      if (saveToDialog !== request || !dialog.open) return;
+      byId("save-to-message").textContent = err.message;
+      if (!/waiting for the destination/.test(err.message) || terminal.has(state.data?.jobs.find(row => row.id === job.id)?.state)) return;
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+  }
+}
+
+async function browseSaveTo(ref = {volume: "", path: []}, after = "") {
+  const request = saveToDialog;
+  const panel = byId("save-to-folders");
+  try {
+    const page = await saveToCall(request.job, "list", after, ref);
+    if (saveToDialog !== request || !byId("save-to-dialog").open) return;
+    panel.hidden = false;
+    if (!after) {
+      panel.replaceChildren();
+      if (ref.volume) {
+        byId("save-to-path").value = page.path;
+        panel.append(button("Up one level", "button secondary", () => browseSaveTo(ref.path.length ? {...ref, path: ref.path.slice(0, -1)} : undefined)));
+      }
+    }
+    for (const volume of page.volumes || []) {
+      panel.append(button(volume.name, "text-button", () => browseSaveTo({volume: volume.id, path: []})));
+    }
+    for (const name of page.names || []) {
+      panel.append(button(name, "text-button", () => browseSaveTo({...ref, path: [...ref.path, name]})));
+    }
+    if (page.more) {
+      panel.append(button("Show more folders", "button secondary", (event) => {
+        event.currentTarget.remove();
+        browseSaveTo(ref, page.names.at(-1));
+      }));
+    }
+  } catch (err) {
+    if (saveToDialog === request) byId("save-to-message").textContent = err.message;
+  }
+}
+
+byId("save-to-browse").addEventListener("click", () => browseSaveTo());
+byId("save-to-native").addEventListener("click", async () => {
+  const request = saveToDialog;
+  try {
+    const folder = await post("desktop/pick-save-folder", {});
+    if (folder && saveToDialog === request) byId("save-to-path").value = folder;
+  } catch (err) {
+    if (saveToDialog === request) byId("save-to-message").textContent = err.message;
+  }
+});
+byId("save-to-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const request = saveToDialog;
+  byId("save-to-apply").disabled = true;
+  try {
+    const view = await saveToCall(request.job, "set", byId("save-to-path").value.trim());
+    saveToViews.set(request.job.id, {...view, checked: Date.now()});
+    if (saveToDialog === request) byId("save-to-dialog").close();
+    renderTransfers();
+  } catch (err) {
+    if (saveToDialog === request) {
+      byId("save-to-message").textContent = err.message;
+      byId("save-to-apply").disabled = false;
+    }
+  }
+});
+setInterval(() => { refreshSaveTo(); }, 2000);
 
 function updatePartialButton() {
   const count = state.data?.savedPartials || 0;
@@ -985,6 +1125,7 @@ function openAccess() {
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
   byId("access-update").checked = peer.update;
+  byId("access-save-to").checked = peer.saveTo;
   byId("direct-address").value = peer.directAddress || "";
   byId("direct-issue").textContent = peer.directIssue || "";
   byId("add-my-peers").hidden = state.data.devices.filter((entry) => entry.paired).length < 2;
@@ -996,7 +1137,7 @@ async function saveAccess(remove) {
   if (remove && !window.confirm("Unpair this device and stop its active transfers?")) return;
   try {
     await post("peer/" + state.accessPeer, {
-      read: byId("access-read").checked, update: byId("access-update").checked, remove,
+      read: byId("access-read").checked, update: byId("access-update").checked, saveTo: byId("access-save-to").checked, remove,
       directAddress: byId("direct-address").value,
     });
     byId("access-dialog").close();

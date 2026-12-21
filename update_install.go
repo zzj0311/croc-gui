@@ -300,6 +300,11 @@ func (m *jobs) updateReadyLocked() error {
 	if m.closing || m.ctx.Err() != nil {
 		return errors.New("Croc GUI is already closing")
 	}
+	for _, p := range m.placements {
+		if p.busy {
+			return errUpdateTransfersActive
+		}
+	}
 	for _, j := range m.items {
 		if !terminal(j.State) || j.running || j.attempt != nil && !j.attempt.finished() {
 			return errUpdateTransfersActive

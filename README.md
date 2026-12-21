@@ -14,6 +14,8 @@ Drop files or folders onto a paired device in the dashboard, or use the native f
 
 For both sends and fetches, the sender reads the original files in place. The receiving drive needs free space for the incoming files. It writes them to a temporary folder in the configured receive location and publishes a unique transfer folder after the transfer completes. The default location is **Downloads/Croc GUI**.
 
+Use **Save to…** on the client that starts a send, fetch, or peer copy to change where the receiver saves the transfer. The same button can move a completed transfer once while it is in the transfer list. For sends and peer copies, the receiving device must grant **Allow remote Save to** to the initiating peer. A move to another drive finishes copying and verifying the files before Croc GUI removes the original.
+
 The transfer queue shows the bytes processed out of the total payload size. **Resumed with** shows how many bytes croc reused from the receiver. With resume support on both endpoints, the receiving device keeps partial files after a failure, cancellation, or restart. Use **Retry** on the device that started the send, fetch, or peer copy. If the source changed, select the files again. Croc checks the full file digest before publishing resumed files.
 
 Inactive partials expire seven days after the last attempt stops. Use **Transfers → Clear saved partials** on the receiving device to free that space immediately. After cleanup, Retry downloads the payload again.

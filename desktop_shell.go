@@ -33,6 +33,10 @@ func prepareDesktop(ctx context.Context, a *api, hidden bool) (func() error, err
 		Mac:     application.MacWindow{CollectionBehavior: application.MacWindowCollectionBehaviorTransient | application.MacWindowCollectionBehaviorIgnoresCycle},
 	})
 	controls := &desktopControls{
+		pickSaveFolder: func() (string, error) {
+			return app.Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).
+				SetTitle("Choose where to save this transfer").PromptForSingleSelection()
+		},
 		show:      func() { mainWindow.Show(); mainWindow.Focus() },
 		hideQuick: func() { quickWindow.Hide() },
 		quick:     &quickDrop{send: a.jobs.sendPaths},

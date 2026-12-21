@@ -55,6 +55,7 @@ type savedJob struct {
 	Refs          []fileRef
 	Plan          *sourcePlan
 	Updated       time.Time
+	SaveKey       string
 }
 
 func (m *jobs) jobRecordDir() string { return filepath.Join(m.store.dir, "transfer-retry") }
@@ -69,7 +70,7 @@ func (m *jobs) persistJobLocked(j *job) error {
 	record := savedJob{
 		View: j.jobView, Local: m.store.id, ResumeID: j.continuation(), RemoteID: j.remoteID,
 		RequestedBy: j.requestedBy, CopyID: j.copyID, CopyRetryFrom: j.copyRetryFrom,
-		CopyAccepted: j.copyAccepted, CopyCancel: j.copyCancel, Refs: j.refs, Plan: j.plan, Updated: time.Now(),
+		CopyAccepted: j.copyAccepted, CopyCancel: j.copyCancel, Refs: j.refs, Plan: j.plan, Updated: time.Now(), SaveKey: j.saveKey,
 	}
 	err := writePrivateJSON(filepath.Join(m.jobRecordDir(), j.ID+".json"), record)
 	if err == nil {
@@ -114,6 +115,7 @@ func (m *jobs) restoreJobs(now time.Time) {
 			resumeID: r.ResumeID, remoteID: r.RemoteID, requestedBy: r.RequestedBy, copyID: r.CopyID,
 			copyRetryFrom: r.CopyRetryFrom, copyAccepted: r.CopyAccepted, copyCancel: r.CopyCancel,
 			refs: r.Refs, plan: r.Plan, finished: r.Updated, updated: r.Updated, persisted: r.Updated,
+			saveKey: r.SaveKey,
 		}
 		if j.Kind == "receive" || j.Kind == "fetch" {
 			j.receiveKey = stageKey(j.Peer, j.resumeID)

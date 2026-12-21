@@ -15,6 +15,7 @@ type copyRequest struct {
 	Target  string    `json:"target"`
 	Refs    []fileRef `json:"refs,omitempty"`
 	RetryOf string    `json:"retryOf,omitempty"`
+	SaveID  string    `json:"saveId,omitempty"`
 }
 
 type copyProgress struct {
@@ -78,7 +79,8 @@ func (m *jobs) handleCopyRPC(controller, method string, body json.RawMessage) (a
 }
 
 func (m *jobs) serveCopy(controller string, req copyRequest) (copyProgress, error) {
-	if !validHex(req.ID, 32) || !validHex(req.Target, 64) || req.Target == controller || req.Target == m.store.id {
+	if !validHex(req.ID, 32) || !validHex(req.Target, 64) || req.Target == controller || req.Target == m.store.id ||
+		req.SaveID != "" && !validHex(req.SaveID, 32) {
 		return copyProgress{}, errors.New("choose a different paired destination")
 	}
 	if req.RetryOf != "" {
@@ -98,6 +100,7 @@ func (m *jobs) serveCopy(controller string, req copyRequest) (copyProgress, erro
 	key := remoteKey{controller, req.ID}
 	if record, ok := m.copies[key]; ok {
 		if j := record.job; j != nil && (j.Peer != req.Target || j.copyRetryFrom != req.RetryOf ||
+			j.saveKey != "" && req.SaveID != "" && j.saveKey != req.SaveID ||
 			(req.RetryOf == "" && !reflect.DeepEqual(j.refs, req.Refs))) {
 			return copyProgress{}, errors.New("copy ID is already in use")
 		}
@@ -129,6 +132,7 @@ func (m *jobs) serveCopy(controller string, req copyRequest) (copyProgress, erro
 	}
 	j.refs, j.requestedBy, j.copyRetryFrom = refs, controller, req.RetryOf
 	j.copyID = req.ID
+	j.saveKey = req.SaveID
 	if prior != nil {
 		j.plan, j.Bytes, j.resumeID = prior.plan, prior.Bytes, prior.continuation()
 	}
@@ -221,6 +225,8 @@ func (m *jobs) startCopyLocked(source string, req copyRequest, name, resumeID st
 	}
 	j.Target, j.remoteID, j.refs, j.copyRetryFrom = req.Target, req.ID, slices.Clone(req.Refs), req.RetryOf
 	j.resumeID = resumeID
+	j.CanSaveTo = true
+	req.SaveID = j.continuation()
 	if err := m.persistJobLocked(j); err != nil {
 		delete(m.items, j.ID)
 		j.cancel()
@@ -240,7 +246,7 @@ func (m *jobs) resumeCopyMonitoring() {
 		if j.Kind != "copy" || terminal(j.State) || j.ctx.Err() != nil {
 			continue
 		}
-		req := copyRequest{ID: j.remoteID, Target: j.Target, Refs: j.refs, RetryOf: j.copyRetryFrom}
+		req := copyRequest{ID: j.remoteID, Target: j.Target, Refs: j.refs, RetryOf: j.copyRetryFrom, SaveID: j.continuation()}
 		if req.RetryOf != "" {
 			req.Refs = nil
 		}
