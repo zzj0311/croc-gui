@@ -22,6 +22,7 @@ type placementView struct {
 	Error       string `json:"error,omitempty"`
 	Moved       bool   `json:"moved"`
 	Unavailable bool   `json:"unavailable,omitempty"`
+	Wrapped     bool   `json:"wrapped,omitempty"`
 }
 
 type placementCommit struct {
@@ -34,6 +35,8 @@ type placementCommit struct {
 type placementOriginal struct {
 	Path, Stamp string
 	Identity    sourceIdentity
+	Items       []placementItem
+	Empty       bool
 }
 
 type filePlacement struct {
@@ -44,6 +47,9 @@ type filePlacement struct {
 	CurrentID                              sourceIdentity
 	CopyStage, CopyToken                   string
 	Commit                                 *placementCommit
+	FlatCommit                             *placementFlatCommit
+	Items                                  []placementItem
+	Flatten                                bool
 	Remove                                 *placementOriginal
 	Updated                                time.Time
 	busy                                   bool
@@ -257,6 +263,7 @@ func (m *jobs) placementAction(ctx context.Context, origin string, req placement
 	defer m.mu.Unlock()
 	if req.Action == "status" {
 		view := p.placementView
+		view.Wrapped = p.Path != "" && len(p.Items) == 0
 		if p.busy {
 			view.State = "saving"
 		}
@@ -272,24 +279,28 @@ func (m *jobs) placementAction(ctx context.Context, origin string, req placement
 	if req.Action != "set" || !m.placementAllowed(origin) {
 		return nil, errors.New("Save to is unavailable")
 	}
-	if p.busy || p.Moved {
-		return nil, errors.New("this transfer cannot be moved again while saving or after it has moved")
-	}
+	explicit := folder != ""
 	if folder == "" {
 		folder = p.Default
 	}
-	if p.Path != "" && filepath.Clean(filepath.Dir(p.Path)) == folder {
+	unwrap := explicit && p.Path != "" && len(p.Items) == 0 && filepath.Clean(filepath.Dir(p.Path)) == folder
+	if p.busy || p.Commit != nil || p.FlatCommit != nil || (p.Moved && !unwrap) {
+		return nil, errors.New("this transfer cannot be moved again while saving or after it has moved")
+	}
+	if len(p.Items) != 0 && p.Path == folder || !explicit && len(p.Items) == 0 && p.Path != "" && filepath.Clean(filepath.Dir(p.Path)) == folder {
 		return p.placementView, nil
 	}
-	old := p.placementView
+	old, wasFlat := p.placementView, p.Flatten
+	p.Flatten = explicit || len(p.Items) != 0
 	p.Folder, p.Error = folder, ""
 	if err := m.persistPlacement(key, p); err != nil {
-		p.placementView = old
+		p.placementView, p.Flatten = old, wasFlat
 		return nil, err
 	}
 	if p.Current != "" {
 		m.startPlacementLocked(key, p)
 	}
+	p.Wrapped = p.Path != "" && len(p.Items) == 0
 	return p.placementView, nil
 }
 
@@ -300,7 +311,7 @@ func (m *jobs) acceptPlacementLocked(j *job, payload, stamp string) (string, err
 	if p.Current != "" {
 		return p.Path, nil
 	}
-	if p.Folder == p.Default {
+	if !p.Flatten && p.Folder == p.Default {
 		output := filepath.Join(p.Default, p.Name)
 		if err := m.commitPlacementLocked(key, p, payload, output, stamp, false, nil); err == nil {
 			return output, nil
@@ -405,10 +416,11 @@ func (m *jobs) finishPlacementCommitLocked(key string, p *filePlacement) error {
 }
 
 func (m *jobs) startPlacementLocked(key string, p *filePlacement) {
-	if p.busy || p.Commit != nil || m.closing {
+	if p.busy || p.Commit != nil || p.FlatCommit != nil || m.closing {
 		return
 	}
 	p.busy, p.State = true, "saving"
+	_ = m.persistPlacement(key, p)
 	m.wakeChangedLocked()
 	ctx, cancel := context.WithCancel(m.ctx)
 	p.cancel = cancel
@@ -432,7 +444,7 @@ func (m *jobs) startPlacementLocked(key string, p *filePlacement) {
 }
 
 func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, from, target, stamp string, move bool) error {
-	if !m.placementAllowed(p.Origin) && (move || target != p.Default) {
+	if !m.placementAllowed(p.Origin) && (p.Flatten || move || target != p.Default) {
 		return errors.New("Full read access was revoked on the destination")
 	}
 	if !move && !p.ownsStage() {
@@ -446,15 +458,33 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 		return errors.New("choose a destination outside the original transfer folder")
 	}
 	output := filepath.Join(folder, p.Name)
-	currentStamp, err := placementStamp(ctx, from)
-	if err != nil || currentStamp != stamp {
-		return errors.New("the original transfer folder has changed")
+	items := p.Items
+	checkSource := func() error {
+		if len(items) != 0 {
+			return checkPlacementItems(ctx, from, items)
+		}
+		currentStamp, err := placementStamp(ctx, from)
+		if err != nil || currentStamp != stamp {
+			return errors.New("the original transfer folder has changed")
+		}
+		return nil
+	}
+	if err := checkSource(); err != nil {
+		return err
 	}
 	identity, err := placementIdentity(from)
 	if err != nil || identity != p.CurrentID {
 		return errors.New("the original transfer folder was replaced")
 	}
 	commit := func(candidate, snapshot string, remove *placementOriginal) error {
+		candidateItems := items
+		if p.Flatten && (len(items) == 0 || candidate != from) {
+			var err error
+			candidateItems, err = readPlacementItems(ctx, candidate)
+			if err != nil {
+				return err
+			}
+		}
 		_, info, err := m.saveFolder(ctx, folder)
 		if err != nil || !os.SameFile(original, info) {
 			return errors.New("the destination folder changed while saving")
@@ -466,8 +496,11 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 		}
 		m.store.mu.RLock()
 		defer m.store.mu.RUnlock()
-		if (move || target != p.Default) && p.Origin != m.store.id && !m.store.settings.Peers[p.Origin].Read {
+		if (p.Flatten || move || target != p.Default) && p.Origin != m.store.id && !m.store.settings.Peers[p.Origin].Read {
 			return errors.New("Full read access was revoked on the destination")
+		}
+		if p.Flatten {
+			return m.commitFlatPlacementLocked(key, p, candidate, folder, candidateItems, move, remove)
 		}
 		return m.commitPlacementLocked(key, p, candidate, output, snapshot, move, remove)
 	}
@@ -477,7 +510,11 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 	}
 	crossVolume := targetID.Volume != identity.Volume
 	if !crossVolume {
-		err = commit(from, stamp, nil)
+		var remove *placementOriginal
+		if p.Flatten && move && len(items) == 0 {
+			remove = &placementOriginal{Path: from, Identity: identity, Empty: true}
+		}
+		err = commit(from, stamp, remove)
 		crossVolume = isCrossDeviceMove(err)
 		if err != nil && !crossVolume {
 			return err
@@ -506,10 +543,10 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 			return err
 		}
 		payload := filepath.Join(stage, "payload")
-		if err := copyPlacement(ctx, from, payload); err != nil {
+		if err := copyPlacement(ctx, from, payload, items); err != nil {
 			return err
 		}
-		if sourceStamp, err := placementStamp(ctx, from); err != nil || sourceStamp != stamp {
+		if err := checkSource(); err != nil {
 			return errors.New("the original transfer folder changed during the copy")
 		}
 		copyStamp, err := placementStamp(ctx, payload)
@@ -518,13 +555,13 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 		}
 		var remove *placementOriginal
 		if move {
-			remove = &placementOriginal{Path: from, Stamp: stamp, Identity: identity}
+			remove = &placementOriginal{Path: from, Stamp: stamp, Identity: identity, Items: items}
 		}
 		if err := commit(payload, copyStamp, remove); err != nil {
 			return err
 		}
-		m.cleanPlacementOriginal(key, p)
 	}
+	m.cleanPlacementOriginal(key, p)
 	if p.Stage != "" {
 		stage := p.stageRecord()
 		_ = removeOwnedReceive(&stage)
@@ -535,7 +572,7 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 func (m *jobs) cleanPlacementCopy(key string, p *filePlacement) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p.CopyStage == "" {
+	if p.CopyStage == "" || p.FlatCommit != nil {
 		return
 	}
 	stage := retainedReceive{Destination: filepath.Dir(p.CopyStage), Directory: p.CopyStage, Token: p.CopyToken}
@@ -552,8 +589,7 @@ func (m *jobs) cleanPlacementOriginal(key string, p *filePlacement) {
 	remove := p.Remove
 	identity, err := placementIdentity(remove.Path)
 	if err == nil && identity == remove.Identity {
-		stamp, err := placementStamp(m.ctx, remove.Path)
-		if err != nil || stamp != remove.Stamp || os.RemoveAll(remove.Path) != nil {
+		if err := removePlacedOriginal(m.ctx, remove); err != nil {
 			return
 		}
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -565,13 +601,13 @@ func (m *jobs) cleanPlacementOriginal(key string, p *filePlacement) {
 	_ = m.persistPlacement(key, p)
 }
 
-func copyPlacement(ctx context.Context, from, to string) error {
+func copyPlacement(ctx context.Context, from, to string, items []placementItem) error {
 	root, err := os.OpenRoot(from)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	return filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+	copyEntry := func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -590,7 +626,19 @@ func copyPlacement(ctx context.Context, from, to string) error {
 			return errors.New("the original transfer contains an unsupported item")
 		}
 		return copyPlacementFile(ctx, root, name, target)
-	})
+	}
+	if len(items) == 0 {
+		return filepath.WalkDir(from, copyEntry)
+	}
+	if err := os.Mkdir(to, 0700); err != nil {
+		return err
+	}
+	for _, item := range items {
+		if err := filepath.WalkDir(filepath.Join(from, item.Name), copyEntry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type placementReader struct {
@@ -660,7 +708,7 @@ func (m *jobs) restorePlacements() {
 		}
 		var p filePlacement
 		path := filepath.Join(m.placementRecords(), entry.Name())
-		if readTransferRecord(path, &p, 64<<10) != nil ||
+		if readTransferRecord(path, &p, 4<<20) != nil ||
 			key != placementKey(p.Origin, p.Source, p.ID) || !localComponent(p.Name) {
 			continue
 		}
@@ -671,10 +719,13 @@ func (m *jobs) restorePlacements() {
 				p.Commit = nil
 			}
 		}
-		resume := p.Commit == nil && p.Current != "" && (p.State == "saving" || p.State == "ready" ||
-			p.State == "saved" && !p.Moved && filepath.Dir(p.Path) != p.Folder)
+		if p.FlatCommit != nil {
+			m.restoreFlatPlacementLocked(key, &p)
+		}
+		resume := p.Commit == nil && p.FlatCommit == nil && p.Current != "" && (p.State == "saving" || p.State == "ready" ||
+			p.State == "saved" && !p.Moved && filepath.Dir(p.Path) != p.Folder && (len(p.Items) == 0 || p.Path != p.Folder))
 		m.placements[key] = &p
-		if p.Current != "" && p.Commit == nil {
+		if p.Current != "" && p.Commit == nil && p.FlatCommit == nil {
 			if j := m.items[p.Job]; j != nil && j.saveKey == key {
 				j.State, j.Percent, j.Destination, j.Message = "complete", 100, p.Path, ""
 				j.cancel()
@@ -705,7 +756,7 @@ func (m *jobs) restorePlacements() {
 
 func (m *jobs) reapPlacementsLocked(now time.Time) {
 	for key, p := range m.placements {
-		if p.busy || p.Commit != nil || p.Remove != nil || p.CopyStage != "" ||
+		if p.busy || p.Commit != nil || p.FlatCommit != nil || p.Remove != nil || p.CopyStage != "" ||
 			p.Current != "" && p.Path == "" || now.Sub(p.Updated) < savedPartialLifetime {
 			continue
 		}

@@ -813,7 +813,7 @@ function renderTransfers() {
         }
       }));
     }
-    if (job.canSaveTo && !save?.moved && !save?.unavailable && job.state !== "cancelled" && job.state !== "failed") {
+    if (job.canSaveTo && (!save?.moved || save.wrapped) && !save?.unavailable && job.state !== "cancelled" && job.state !== "failed") {
       const change = button("Save to…", "button secondary", () => showSaveTo(job));
       change.disabled = save?.state === "saving";
       actions.append(change);
@@ -850,7 +850,8 @@ async function refreshSaveTo() {
     }
     const due = jobs.filter(job => {
       const previous = saveToViews.get(job.id);
-      return !previous?.moved && Date.now() - (previous?.checked || 0) > (previous?.unavailable ? 20000 : previous?.state === "saved" ? 10000 : 2000);
+      return (!previous?.moved || previous.wrapped || previous.state === "saving") &&
+        Date.now() - (previous?.checked || 0) > (previous?.unavailable ? 20000 : previous?.state === "saved" ? 10000 : 2000);
     }).slice(0, 8);
     await Promise.all(due.map(async job => {
       const before = saveToViews.get(job.id);
@@ -878,6 +879,7 @@ async function showSaveTo(job) {
   const request = saveToDialog = {job, listing: 0};
   byId("save-to-title").textContent = "Save to · " + device;
   byId("save-to-path").value = saveToViews.get(job.id)?.folder || "";
+  byId("save-to-path").readOnly = false;
   byId("save-to-folders").hidden = true;
   byId("save-to-native").hidden = job.kind !== "fetch" || !state.native;
   byId("save-to-apply").disabled = true;
@@ -889,10 +891,15 @@ async function showSaveTo(job) {
       const view = await saveToCall(job, "status");
       if (saveToDialog !== request || !dialog.open) return;
       byId("save-to-path").value = view.folder || "";
-      byId("save-to-message").textContent = view.error || (view.path ? "Choose a folder to move the saved files." : "");
-      byId("save-to-apply").disabled = view.moved || view.unavailable || view.state === "saving";
+      const unwrap = view.moved && view.wrapped;
+      byId("save-to-path").readOnly = unwrap;
+      byId("save-to-message").textContent = view.error || (unwrap
+        ? "Remove the timestamped folder and keep its files here."
+        : view.path ? "Choose a folder to move the saved files." : "");
+      byId("save-to-apply").disabled = view.moved && !unwrap || view.unavailable || view.state === "saving";
       byId("save-to-go").disabled = view.moved || view.unavailable || view.state === "saving";
-      if (!view.unavailable) {
+      if (unwrap) byId("save-to-native").hidden = true;
+      if (!view.unavailable && !unwrap) {
         const folder = view.folder;
         if (!folder || !await browseSaveTo({folder, quiet: true})) {
           if (saveToDialog === request && dialog.open && !request.listingChanged) await browseSaveTo();

@@ -69,7 +69,7 @@ func allowSaveTo(t *testing.T, device testDevice, peer string, allow bool) {
 }
 
 func sameSaveFolder(path, folder string) bool {
-	actual, first := os.Stat(filepath.Dir(path))
+	actual, first := os.Stat(path)
 	expected, second := os.Stat(folder)
 	return first == nil && second == nil && os.SameFile(actual, expected)
 }
@@ -169,7 +169,7 @@ func TestSaveToGrantPlacementAndOneCompletedMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := awaitPlacement(t, dest, source.id, req, "saved")
-	if first.Moved {
+	if first.Moved || first.Wrapped || !sameSaveFolder(first.Path, custom) {
 		t.Fatal("choosing a folder before validation consumed the completed move")
 	}
 	verifyFile(t, filepath.Join(first.Path, "file.txt"), body)
@@ -177,14 +177,18 @@ func TestSaveToGrantPlacementAndOneCompletedMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Folder = t.TempDir()
-	collision := filepath.Join(req.Folder, filepath.Base(first.Path))
-	if err := os.Mkdir(collision, 0700); err != nil {
+	collision := filepath.Join(req.Folder, "file.txt")
+	if err := os.WriteFile(collision, []byte("already there"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.placementAction(t.Context(), source.id, req); err != nil {
 		t.Fatal(err)
 	}
 	_ = awaitPlacement(t, dest, source.id, req, "save-failed")
+	verifyFile(t, collision, []byte("already there"))
+	if _, err := os.Stat(filepath.Join(req.Folder, "empty")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a collision left part of the transfer in the chosen folder: %v", err)
+	}
 	verifyFile(t, filepath.Join(first.Path, "file.txt"), body)
 	allowSaveTo(t, dest, source.id, false)
 	req.Folder = t.TempDir()
@@ -221,12 +225,120 @@ func TestSaveToGrantPlacementAndOneCompletedMove(t *testing.T) {
 		t.Fatalf("the completed move was not recorded: %+v", last)
 	}
 	verifyFile(t, filepath.Join(last.Path, "file.txt"), body)
-	if _, err := os.Stat(first.Path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the former published folder remained after the move: %v", err)
+	if _, err := os.Stat(filepath.Join(first.Path, "file.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an original transfer item remained after the move: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(first.Path, "Visible folder")); err != nil {
+		t.Fatalf("the move affected a folder that was already in the destination: %v", err)
 	}
 	req.Folder = t.TempDir()
 	if _, err := m.placementAction(t.Context(), source.id, req); err == nil {
 		t.Fatal("a second move was accepted")
+	}
+}
+
+func TestSaveToRecoversPartiallyPublishedOriginalTree(t *testing.T) {
+	dest := fixtureDevice(t, "fixture", relayConfig{})
+	source := testStore(t)
+	pairStores(t, dest.store, source, true)
+	from, to := t.TempDir(), t.TempDir()
+	for _, file := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(from, file), []byte(file), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := readPlacementItems(t.Context(), from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromID, err := placementIdentity(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toID, err := placementIdentity(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := placementStamp(t.Context(), from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := randomID()
+	key := placementKey(source.id, source.id, id)
+	record := &filePlacement{
+		placementView: placementView{Folder: to, Path: from, State: "saving"},
+		Origin:        source.id, Source: source.id, ID: id, Default: filepath.Dir(from), Name: filepath.Base(from),
+		Current: from, CurrentID: fromID, Stamp: stamp, Flatten: true,
+		FlatCommit: &placementFlatCommit{From: from, To: to, FromID: fromID, ToID: toID, Items: items, Move: true},
+	}
+	if err := dest.jobs.persistPlacement(key, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishPayload(filepath.Join(from, items[0].Name), filepath.Join(to, items[0].Name)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	restarted := newJobs(ctx, dest.store, "fixture", dest.jobs.work)
+	defer func() { cancel(); restarted.close() }()
+	dest.jobs = restarted
+	req := placementRequest{ID: id, Source: source.id, Folder: to, Action: "set"}
+	_ = awaitPlacement(t, dest, source.id, req, "save-failed")
+	for _, item := range items {
+		verifyFile(t, filepath.Join(from, item.Name), []byte(item.Name))
+	}
+	if _, err := dest.jobs.placementAction(t.Context(), source.id, req); err != nil {
+		t.Fatal(err)
+	}
+	_ = awaitPlacement(t, dest, source.id, req, "saved")
+	for _, item := range items {
+		verifyFile(t, filepath.Join(to, item.Name), []byte(item.Name))
+	}
+}
+
+func TestSaveToUnwrapsAnOlderCompletedMoveInPlace(t *testing.T) {
+	dest := fixtureDevice(t, "fixture", relayConfig{})
+	source := testStore(t)
+	pairStores(t, dest.store, source, true)
+	target := t.TempDir()
+	wrapper := filepath.Join(target, "2026-12-23 202416 - f2ee121f")
+	original := filepath.Join(wrapper, "Original folder")
+	if err := os.MkdirAll(original, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(original, "note.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := placementIdentity(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := placementStamp(t.Context(), wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer := randomID()
+	p := &filePlacement{
+		placementView: placementView{Folder: target, Path: wrapper, State: "saved", Moved: true},
+		Origin:        source.id, Source: source.id, ID: transfer, Current: wrapper, CurrentID: id, Stamp: stamp, Name: filepath.Base(wrapper),
+	}
+	dest.jobs.mu.Lock()
+	dest.jobs.placements[placementKey(source.id, source.id, transfer)] = p
+	dest.jobs.mu.Unlock()
+	req := placementRequest{ID: transfer, Source: source.id, Action: "set", Folder: t.TempDir()}
+	if _, err := dest.jobs.placementAction(t.Context(), source.id, req); err == nil {
+		t.Fatal("the completed move could be repeated to another folder")
+	}
+	req.Folder = target
+	if _, err := dest.jobs.placementAction(t.Context(), source.id, req); err != nil {
+		t.Fatal(err)
+	}
+	view := awaitPlacement(t, dest, source.id, req, "saved")
+	if !view.Moved || view.Wrapped || !sameSaveFolder(view.Path, target) {
+		t.Fatalf("the older move was not unwrapped: %+v", view)
+	}
+	verifyFile(t, filepath.Join(target, "Original folder", "note.txt"), []byte("original"))
+	if _, err := os.Stat(wrapper); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the wrapper remained after unwrapping: %v", err)
 	}
 }
 
