@@ -164,6 +164,15 @@ func (m *jobs) placementAllowed(origin string) bool {
 	return origin == m.store.id || m.store.snapshot().Peers[origin].Read
 }
 
+func samePlacementFolder(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	left, leftErr := os.Stat(a)
+	right, rightErr := os.Stat(b)
+	return leftErr == nil && rightErr == nil && left.IsDir() && right.IsDir() && os.SameFile(left, right)
+}
+
 func (m *jobs) saveFolder(ctx context.Context, folder string) (string, os.FileInfo, error) {
 	location, err := m.tree.resolveFolder(ctx, folder)
 	if err != nil {
@@ -283,11 +292,12 @@ func (m *jobs) placementAction(ctx context.Context, origin string, req placement
 	if folder == "" {
 		folder = p.Default
 	}
-	unwrap := explicit && p.Path != "" && len(p.Items) == 0 && filepath.Clean(filepath.Dir(p.Path)) == folder
+	unwrap := explicit && p.Path != "" && len(p.Items) == 0 && samePlacementFolder(filepath.Dir(p.Path), folder)
 	if p.busy || p.Commit != nil || p.FlatCommit != nil || (p.Moved && !unwrap) {
 		return nil, errors.New("this transfer cannot be moved again while saving or after it has moved")
 	}
-	if len(p.Items) != 0 && p.Path == folder || !explicit && len(p.Items) == 0 && p.Path != "" && filepath.Clean(filepath.Dir(p.Path)) == folder {
+	if p.Path != "" && (len(p.Items) != 0 && samePlacementFolder(p.Path, folder) ||
+		!explicit && len(p.Items) == 0 && samePlacementFolder(filepath.Dir(p.Path), folder)) {
 		return p.placementView, nil
 	}
 	old, wasFlat := p.placementView, p.Flatten
@@ -471,7 +481,7 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 	if err != nil {
 		return err
 	}
-	if relative, err := filepath.Rel(from, folder); err == nil && filepath.IsLocal(relative) {
+	if relative, err := filepath.Rel(nativeSourcePath(from), folder); err == nil && filepath.IsLocal(relative) {
 		return errors.New("choose a destination outside the original transfer folder")
 	}
 	output := filepath.Join(folder, p.Name)
