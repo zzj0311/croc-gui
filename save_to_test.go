@@ -342,6 +342,35 @@ func TestSaveToUnwrapsAnOlderCompletedMoveInPlace(t *testing.T) {
 	}
 }
 
+func TestPlacementStampIgnoresDirectoryTimestamps(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "item.txt")
+	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := placementStamp(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := stampPlacementTree(t.Context(), dir, true)
+	if err != nil || !placementStampMatches(t.Context(), dir, legacy) {
+		t.Fatalf("the old receipt was rejected: %v", err)
+	}
+	older := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(dir, older, older); err != nil {
+		t.Fatal(err)
+	}
+	if !placementStampMatches(t.Context(), dir, stamp) {
+		t.Fatal("a directory timestamp invalidated an unchanged transfer")
+	}
+	if err := os.WriteFile(file, []byte("changed content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if placementStampMatches(t.Context(), dir, stamp) {
+		t.Fatal("the changed file still matched the receipt")
+	}
+}
+
 func TestPackagedSaveToFromInitiatingJobs(t *testing.T) {
 	binary := integrationCroc(t)
 	for _, kind := range []string{"send", "fetch", "copy"} {

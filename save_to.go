@@ -351,6 +351,20 @@ func placementIdentity(path string) (sourceIdentity, error) {
 }
 
 func placementStamp(ctx context.Context, path string) (string, error) {
+	return stampPlacementTree(ctx, path, false)
+}
+
+func placementStampMatches(ctx context.Context, path, stamp string) bool {
+	current, err := placementStamp(ctx, path)
+	if err != nil || current == stamp {
+		return err == nil
+	}
+	// Older transfer receipts also recorded directory sizes and timestamps.
+	legacy, err := stampPlacementTree(ctx, path, true)
+	return err == nil && legacy == stamp
+}
+
+func stampPlacementTree(ctx context.Context, path string, legacy bool) (string, error) {
 	hash := sha256.New()
 	encode := json.NewEncoder(hash)
 	err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
@@ -370,6 +384,9 @@ func placementStamp(ctx context.Context, path string) (string, error) {
 		rel, err := filepath.Rel(path, name)
 		if err != nil {
 			return err
+		}
+		if info.IsDir() && !legacy {
+			return encode.Encode([]any{rel, info.Mode()})
 		}
 		return encode.Encode([]any{rel, info.Mode(), info.Size(), info.ModTime().UnixNano()})
 	})
@@ -463,8 +480,7 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 		if len(items) != 0 {
 			return checkPlacementItems(ctx, from, items)
 		}
-		currentStamp, err := placementStamp(ctx, from)
-		if err != nil || currentStamp != stamp {
+		if !placementStampMatches(ctx, from, stamp) {
 			return errors.New("the original transfer folder has changed")
 		}
 		return nil

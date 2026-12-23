@@ -63,8 +63,7 @@ func checkPlacementItems(ctx context.Context, folder string, items []placementIt
 		if !localComponent(item.Name) || !matchingPlacementItem(path, item) {
 			return errors.New("an original transfer item was removed or replaced")
 		}
-		stamp, err := placementStamp(ctx, path)
-		if err != nil || stamp != item.Stamp {
+		if !placementStampMatches(ctx, path, item.Stamp) {
 			return errors.New("an original transfer item has changed")
 		}
 	}
@@ -219,8 +218,7 @@ func removePlacedOriginal(ctx context.Context, remove *placementOriginal) error 
 		}
 		return nil
 	}
-	stamp, err := placementStamp(ctx, remove.Path)
-	if err != nil || stamp != remove.Stamp {
+	if !placementStampMatches(ctx, remove.Path, remove.Stamp) {
 		return errors.New("the original transfer folder has changed")
 	}
 	return os.RemoveAll(remove.Path)
