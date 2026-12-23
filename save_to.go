@@ -56,6 +56,7 @@ type placementRequest struct {
 }
 
 type placementFolders struct {
+	Ref     *fileRef `json:"ref,omitempty"`
 	Volumes []volume `json:"volumes,omitempty"`
 	Names   []string `json:"names,omitempty"`
 	More    bool     `json:"more,omitempty"`
@@ -154,7 +155,7 @@ func (p *filePlacement) ownsStage() bool {
 }
 
 func (m *jobs) placementAllowed(origin string) bool {
-	return origin == m.store.id || m.store.snapshot().Peers[origin].SaveTo
+	return origin == m.store.id || m.store.snapshot().Peers[origin].Read
 }
 
 func (m *jobs) saveFolder(ctx context.Context, folder string) (string, os.FileInfo, error) {
@@ -188,7 +189,7 @@ func (m *jobs) listSaveFolders(ctx context.Context, ref fileRef, after string) (
 	}
 	// Order pages lexically and expose only directory names.
 	sort.Strings(names)
-	result := placementFolders{Path: path}
+	result := placementFolders{Path: path, Ref: &ref}
 	for _, name := range names {
 		if ctx.Err() != nil {
 			return placementFolders{}, ctx.Err()
@@ -221,16 +222,28 @@ func (m *jobs) placementAction(ctx context.Context, origin string, req placement
 	if !m.placementAllowed(origin) {
 		m.mu.Unlock()
 		if p != nil && req.Action == "status" {
-			return placementView{Unavailable: true, Error: "The destination has not granted remote Save to access."}, nil
+			return placementView{Unavailable: true, Error: "The destination has not granted Full read access."}, nil
 		}
-		return nil, errors.New("the destination has not granted remote Save to access")
+		return nil, errors.New("the destination has not granted Full read access")
 	}
 	m.mu.Unlock()
 	if p == nil {
 		return nil, errors.New("waiting for the destination to accept this transfer")
 	}
-	if req.Action == "list" && req.List != nil {
-		return m.listSaveFolders(ctx, *req.List, req.Folder)
+	if req.Action == "list" {
+		ref, after := req.List, req.Folder
+		if ref == nil {
+			location, err := m.tree.resolveFolder(ctx, req.Folder)
+			if err != nil {
+				return nil, err
+			}
+			ref, after = &fileRef{Volume: location.Volume.ID, Path: location.Path}, ""
+		}
+		folders, err := m.listSaveFolders(ctx, *ref, after)
+		if err == nil && !m.placementAllowed(origin) {
+			return nil, errors.New("Full read access was revoked")
+		}
+		return folders, err
 	}
 	var folder string
 	if req.Action == "set" && req.Folder != "" {
@@ -420,7 +433,7 @@ func (m *jobs) startPlacementLocked(key string, p *filePlacement) {
 
 func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, from, target, stamp string, move bool) error {
 	if !m.placementAllowed(p.Origin) && (move || target != p.Default) {
-		return errors.New("remote Save to access was revoked")
+		return errors.New("Full read access was revoked on the destination")
 	}
 	if !move && !p.ownsStage() {
 		return errors.New("the verified transfer staging folder is unavailable")
@@ -453,8 +466,8 @@ func (m *jobs) placeFiles(ctx context.Context, key string, p *filePlacement, fro
 		}
 		m.store.mu.RLock()
 		defer m.store.mu.RUnlock()
-		if (move || target != p.Default) && p.Origin != m.store.id && !m.store.settings.Peers[p.Origin].SaveTo {
-			return errors.New("remote Save to access was revoked")
+		if (move || target != p.Default) && p.Origin != m.store.id && !m.store.settings.Peers[p.Origin].Read {
+			return errors.New("Full read access was revoked on the destination")
 		}
 		return m.commitPlacementLocked(key, p, candidate, output, snapshot, move, remove)
 	}

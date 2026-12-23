@@ -60,7 +60,7 @@ func allowSaveTo(t *testing.T, device testDevice, peer string, allow bool) {
 	t.Helper()
 	if err := device.store.update(func(cfg *settings) error {
 		p := cfg.Peers[peer]
-		p.SaveTo = allow
+		p.Read = allow
 		cfg.Peers[peer] = p
 		return nil
 	}); err != nil {
@@ -125,6 +125,22 @@ func TestSaveToGrantPlacementAndOneCompletedMove(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(custom) })
+	}
+	if err := os.Mkdir(filepath.Join(custom, "Visible folder"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(custom, "hidden-from-picker.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	list := req
+	list.Action, list.Folder = "list", custom
+	folders, err := m.placementAction(t.Context(), source.id, list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := folders.(placementFolders)
+	if page.Ref == nil || len(page.Names) != 1 || page.Names[0] != "Visible folder" {
+		t.Fatalf("path listing did not return folders only: %+v", page)
 	}
 	req.Folder = dest.store.dir
 	if _, err := m.placementAction(t.Context(), source.id, req); err == nil {

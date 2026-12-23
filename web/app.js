@@ -833,6 +833,7 @@ function renderTransfers() {
 
 const saveToViews = new Map();
 let saveToDialog;
+let saveToPathTimer;
 let pollingSaveTo = false;
 const saveToCall = (job, action, folder = "", list) =>
   post("job/" + job.id + "/save-to", {action, folder, list});
@@ -857,7 +858,7 @@ async function refreshSaveTo() {
       try {
         view = await saveToCall(job, "status");
       } catch (err) {
-        view = {...before, unavailable: /uses its default folder|not granted remote Save to/.test(err.message)};
+        view = {...before, unavailable: /uses its default folder|not granted (Full read|remote Save to) access/.test(err.message)};
       }
       view.requested = before?.requested;
       const checked = Date.now();
@@ -874,13 +875,13 @@ async function showSaveTo(job) {
   const dialog = byId("save-to-dialog");
   const target = job.kind === "copy" ? job.target : job.peer;
   const device = job.kind === "fetch" ? "This device" : state.data.devices.find(d => d.id === target)?.name || "Destination";
-  const request = saveToDialog = {job};
+  const request = saveToDialog = {job, listing: 0};
   byId("save-to-title").textContent = "Save to · " + device;
   byId("save-to-path").value = saveToViews.get(job.id)?.folder || "";
   byId("save-to-folders").hidden = true;
   byId("save-to-native").hidden = job.kind !== "fetch" || !state.native;
   byId("save-to-apply").disabled = true;
-  byId("save-to-browse").disabled = true;
+  byId("save-to-go").disabled = true;
   byId("save-to-message").textContent = "Checking the destination…";
   dialog.showModal();
   while (saveToDialog === request && dialog.open) {
@@ -890,7 +891,13 @@ async function showSaveTo(job) {
       byId("save-to-path").value = view.folder || "";
       byId("save-to-message").textContent = view.error || (view.path ? "Choose a folder to move the saved files." : "");
       byId("save-to-apply").disabled = view.moved || view.unavailable || view.state === "saving";
-      byId("save-to-browse").disabled = view.moved || view.unavailable || view.state === "saving";
+      byId("save-to-go").disabled = view.moved || view.unavailable || view.state === "saving";
+      if (!view.unavailable) {
+        const folder = view.folder;
+        if (!folder || !await browseSaveTo({folder, quiet: true})) {
+          if (saveToDialog === request && dialog.open && !request.listingChanged) await browseSaveTo();
+        }
+      }
       return;
     } catch (err) {
       if (saveToDialog !== request || !dialog.open) return;
@@ -901,43 +908,72 @@ async function showSaveTo(job) {
   }
 }
 
-async function browseSaveTo(ref = {volume: "", path: []}, after = "") {
+async function browseSaveTo({ref, folder, after = "", quiet = false} = {}) {
   const request = saveToDialog;
   const panel = byId("save-to-folders");
+  clearTimeout(saveToPathTimer);
+  if (!folder && !ref) ref = {volume: "", path: []};
+  const listing = ++request.listing;
   try {
-    const page = await saveToCall(request.job, "list", after, ref);
-    if (saveToDialog !== request || !byId("save-to-dialog").open) return;
+    const page = await saveToCall(request.job, "list", folder || after, ref);
+    if (saveToDialog !== request || listing !== request.listing || !byId("save-to-dialog").open) return false;
+    const current = page.ref || ref;
     panel.hidden = false;
     if (!after) {
       panel.replaceChildren();
-      if (ref.volume) {
-        byId("save-to-path").value = page.path;
-        panel.append(button("Up one level", "button secondary", () => browseSaveTo(ref.path.length ? {...ref, path: ref.path.slice(0, -1)} : undefined)));
+      if (current?.volume) {
+        if (!quiet) byId("save-to-path").value = page.path;
+        panel.append(button("↑ Up one level", "save-folder-option", () => browseSaveTo(current.path.length
+          ? {ref: {...current, path: current.path.slice(0, -1)}}
+          : undefined)));
       }
     }
+    const open = next => {
+      request.listingChanged = true;
+      browseSaveTo({ref: next});
+    };
     for (const volume of page.volumes || []) {
-      panel.append(button(volume.name, "text-button", () => browseSaveTo({volume: volume.id, path: []})));
+      panel.append(button(volume.name, "save-folder-option", () => open({volume: volume.id, path: []})));
     }
     for (const name of page.names || []) {
-      panel.append(button(name, "text-button", () => browseSaveTo({...ref, path: [...ref.path, name]})));
+      panel.append(button(name, "save-folder-option", () => open({...current, path: [...current.path, name]})));
     }
     if (page.more) {
       panel.append(button("Show more folders", "button secondary", (event) => {
         event.currentTarget.remove();
-        browseSaveTo(ref, page.names.at(-1));
+        browseSaveTo({ref: current, after: page.names.at(-1)});
       }));
     }
+    if (!page.names?.length && !page.volumes?.length && !after) {
+      panel.append(node("p", "save-folder-empty", current?.volume ? "No subfolders" : "No available volumes"));
+    }
+    return true;
   } catch (err) {
-    if (saveToDialog === request) byId("save-to-message").textContent = err.message;
+    if (!quiet && saveToDialog === request && listing === request.listing) byId("save-to-message").textContent = err.message;
+    return false;
   }
 }
 
-byId("save-to-browse").addEventListener("click", () => browseSaveTo());
+byId("save-to-go").addEventListener("click", () => browseSaveTo({folder: byId("save-to-path").value.trim()}));
+byId("save-to-path").addEventListener("input", event => {
+  if (byId("save-to-go").disabled) return;
+  const request = saveToDialog;
+  const folder = event.target.value.trim();
+  request.listingChanged = true;
+  request.listing++;
+  clearTimeout(saveToPathTimer);
+  saveToPathTimer = setTimeout(() => {
+    if (saveToDialog === request && byId("save-to-dialog").open) browseSaveTo({folder, quiet: true});
+  }, 250);
+});
 byId("save-to-native").addEventListener("click", async () => {
   const request = saveToDialog;
   try {
     const folder = await post("desktop/pick-save-folder", {});
-    if (folder && saveToDialog === request) byId("save-to-path").value = folder;
+    if (folder && saveToDialog === request && byId("save-to-dialog").open) {
+      byId("save-to-path").value = folder;
+      await browseSaveTo({folder, quiet: true});
+    }
   } catch (err) {
     if (saveToDialog === request) byId("save-to-message").textContent = err.message;
   }
@@ -1137,7 +1173,6 @@ function openAccess() {
   byId("access-peer").textContent = peer.name;
   byId("access-read").checked = peer.read;
   byId("access-update").checked = peer.update;
-  byId("access-save-to").checked = peer.saveTo;
   byId("direct-address").value = peer.directAddress || "";
   byId("direct-issue").textContent = peer.directIssue || "";
   byId("add-my-peers").hidden = state.data.devices.filter((entry) => entry.paired).length < 2;
@@ -1149,7 +1184,7 @@ async function saveAccess(remove) {
   if (remove && !window.confirm("Unpair this device and stop its active transfers?")) return;
   try {
     await post("peer/" + state.accessPeer, {
-      read: byId("access-read").checked, update: byId("access-update").checked, saveTo: byId("access-save-to").checked, remove,
+      read: byId("access-read").checked, update: byId("access-update").checked, remove,
       directAddress: byId("direct-address").value,
     });
     byId("access-dialog").close();
@@ -1707,12 +1742,20 @@ renderHeader();
 renderBrowser();
 renderTransfers();
 window.crocDesktopNotice = tell;
+for (const type of ["dragover", "drop"]) {
+  window.addEventListener(type, event => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    if (type === "drop" && !state.native) tell("Open the Croc GUI desktop window to drop files.");
+  });
+}
 async function startDashboard() {
   try {
     const response = await fetch("/native/token");
     if (response.ok) {
       token = (await response.json()).token;
       state.native = true;
+      await import("/wails/runtime.js").catch(() => tell("Drag and drop is unavailable. Use Send files or Send folder."));
     }
   } catch {}
   tick();

@@ -47,7 +47,6 @@ type deviceView struct {
 	Paired         bool   `json:"paired"`
 	Read           bool   `json:"read"`
 	Update         bool   `json:"update"`
-	SaveTo         bool   `json:"saveTo"`
 	DirectAddress  string `json:"directAddress,omitempty"`
 	DirectIssue    string `json:"directIssue,omitempty"`
 }
@@ -265,7 +264,7 @@ func (a *api) state(w http.ResponseWriter, _ *http.Request) {
 		data.Pairing = a.pairing.views()
 	}
 	for id, p := range cfg.Peers {
-		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update, SaveTo: p.SaveTo}
+		view := deviceView{ID: id, Name: p.Name, Status: "offline", Paired: true, Read: p.Read, Update: p.Update}
 		view.DirectAddress, view.DirectIssue = p.DirectAddress, a.links.directStatus(id)
 		if s := a.links.current(id, ""); s != nil {
 			view.Status, view.ControlAdapter = string(s.route), s.adapter
@@ -323,7 +322,6 @@ func (a *api) pair(w http.ResponseWriter, r *http.Request) {
 				return errors.New("the device exchange key has changed")
 			}
 			p.Read, p.Update = saved.Read, saved.Update
-			p.SaveTo = saved.SaveTo
 			p.DirectAddress = saved.DirectAddress
 		} else {
 			p.Read, p.Update = req.Read == nil || *req.Read, req.Update == nil || *req.Update
@@ -338,7 +336,7 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Read           bool    `json:"read"`
 		Update         *bool   `json:"update"`
-		SaveTo         *bool   `json:"saveTo"`
+		LegacySaveTo   *bool   `json:"saveTo"`                   // Accepted from the v0.2.21 dashboard.
 		ManageBrowsing *bool   `json:"manageBrowsing,omitempty"` // Accepted from older dashboard builds.
 		Remove         bool    `json:"remove"`
 		DirectAddress  *string `json:"directAddress,omitempty"`
@@ -368,9 +366,6 @@ func (a *api) peer(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.Update != nil {
 				p.Update = *req.Update
-			}
-			if req.SaveTo != nil {
-				p.SaveTo = *req.SaveTo
 			}
 			cfg.Peers[id] = p
 		}

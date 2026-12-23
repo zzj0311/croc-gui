@@ -134,6 +134,11 @@ textarea { resize: vertical; }
 input[readonly] { background: #f4f7f1 !important; }
 .field-row { display: flex; gap: 7px; }
 .field-row input { min-width: 0; }
+#save-to-folders { display: grid; gap: 2px; max-height: min(40vh, 280px); overflow: auto; margin-top: 10px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; }
+#save-to-folders[hidden] { display: none; }
+.save-folder-option { border: 0; border-radius: 5px; background: transparent; color: var(--ink); padding: 7px 9px; text-align: left; overflow-wrap: anywhere; }
+.save-folder-option:hover, .save-folder-option:focus-visible { background: #edf3e8; }
+.save-folder-empty { padding: 7px 9px; }
 .check { display: flex; align-items: flex-start; gap: 8px; margin-top: 13px; font-size: .84rem; }
 input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--green); flex: none; }
 .access-check { padding: 11px; border: 1px solid var(--line); border-radius: 9px; margin-bottom: 11px; }

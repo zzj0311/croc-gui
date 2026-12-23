@@ -105,7 +105,7 @@
     <textarea id="peer-invite" rows="3" placeholder="crocgui1:…" spellcheck="false"></textarea>
     <div id="pair-preview" class="notice" hidden></div>
     <div id="pair-permissions" hidden>
-      <label class="check access-check"><input id="pair-read" type="checkbox" checked><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files.</small></span></label>
+      <label class="check access-check"><input id="pair-read" type="checkbox" checked><span><strong>Full read access</strong><small>Allow this device to browse, fetch, and request copies of local files and choose where to save transfers it starts.</small></span></label>
       <label class="check access-check"><input id="pair-update" type="checkbox" checked><span><strong>Allow remote updates</strong><small>Allow this device to update Croc GUI and restart it when idle.</small></span></label>
     </div>
     <p id="pair-error" class="field-message" role="alert"></p>
@@ -116,9 +116,8 @@
   <dialog id="access-dialog">
     <div class="dialog-head"><h2>Device access</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="access-peer"></p>
-    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, preview, fetch, and request copies of readable local files. It can also change the shared Home and hidden paths that other peers see.</small></span></label>
+    <label class="check access-check"><input id="access-read" type="checkbox"><span><strong>Full read access</strong><small>Allow this device to browse, preview, fetch, and request copies of local files, change the shared browser layout, and choose where to save transfers it starts.</small></span></label>
     <label class="check access-check"><input id="access-update" type="checkbox"><span><strong>Allow remote updates</strong><small>Allow this device to install the latest Croc GUI release and restart this app when it is idle.</small></span></label>
-    <label class="check access-check"><input id="access-save-to" type="checkbox"><span><strong>Allow remote Save to</strong><small>Let this peer choose a writable folder for transfers it starts.</small></span></label>
     <label for="direct-address">Direct address</label>
     <input id="direct-address" placeholder="device.example.net:41773" spellcheck="false">
     <p id="direct-issue" class="muted"></p>
@@ -149,14 +148,17 @@
     <div class="dialog-head"><h2 id="save-to-title">Save to</h2><button type="button" class="icon-button close" aria-label="Close">×</button></div>
     <p id="save-to-message" class="field-message" role="status"></p>
     <form id="save-to-form">
-      <label>Destination folder<input id="save-to-path" type="text" autocomplete="off"></label>
+      <label for="save-to-path">Destination folder</label>
+      <div class="field-row">
+        <input id="save-to-path" type="text" autocomplete="off">
+        <button type="button" class="button secondary" id="save-to-go">Go</button>
+      </div>
+      <div id="save-to-folders" aria-label="Destination folders" hidden></div>
       <div class="dialog-actions">
-        <button type="button" class="button secondary" id="save-to-browse">Browse folders</button>
         <button type="button" class="button secondary" id="save-to-native" hidden>Choose local folder…</button>
         <button type="submit" class="button primary" id="save-to-apply">Save to folder</button>
       </div>
     </form>
-    <div id="save-to-folders" hidden></div>
   </dialog>
 
   <dialog id="peer-update-dialog" aria-labelledby="peer-update-title">
